@@ -16,7 +16,7 @@ import { waitForTerminal, WaitTimeout } from '../cli/wait.js';
 import { findSkillDoc, listSkillDocs, loadRootSkillDoc, loadSkillsIndexDoc } from '../cli/skill.js';
 import { MediagraphClient, MediagraphApiError, DryRunIntercept } from '../api/client.js';
 import { getAuthStatus, type Runtime } from '../core/runtime.js';
-import type { ToolDefinition, ToolResult } from '../tools/shared.js';
+import type { ToolDefinition } from '../tools/shared.js';
 import { toolDefinitions } from '../tools/index.js';
 
 describe('cli/errors', () => {
@@ -328,6 +328,29 @@ describe('cli/pagination', () => {
     expect(result._paginated).toBe(true);
   });
 
+  it('clears the continuation after a filtered page followed by a final hosted page', async () => {
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ assets: [], returned_count: 0, next_page: 2 })
+      .mockResolvedValueOnce({ assets: [{ id: 8 }], returned_count: 1 });
+    const result = await paginate({}, invoke, { perPage: 1 });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ assets: [{ id: 8 }], returned_count: 1, _collected: 1, _pages_fetched: 2 });
+    expect(result).not.toHaveProperty('next_page');
+  });
+
+  it('counts only rows emitted by --limit and keeps a continuation only at a page boundary', async () => {
+    for (const limit of [3, 4]) {
+      const invoke = vi.fn()
+        .mockResolvedValueOnce({ assets: [1, 2], returned_count: 2, next_page: 2 })
+        .mockResolvedValueOnce({ assets: [3, 4], returned_count: 2, next_page: 3 });
+      const result = await paginate({}, invoke, { perPage: 2, limit });
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(result).toMatchObject({ assets: [1, 2, 3, 4].slice(0, limit), returned_count: limit, _collected: limit });
+      if (limit === 3) expect(result).not.toHaveProperty('next_page');
+      else expect(result).toHaveProperty('next_page', 3);
+    }
+  });
+
   it('returns non-list responses unchanged', async () => {
     const result = await paginate({}, async () => ({ ok: true, status: 'ready' }));
     expect(result).toEqual({ ok: true, status: 'ready' });
@@ -612,19 +635,15 @@ describe('cli/wait', () => {
     },
   };
 
-  function ok(body: unknown): ToolResult {
-    return { content: [{ type: 'text', text: JSON.stringify(body) }] };
-  }
-
   beforeEach(() => {
     vi.useFakeTimers();
   });
 
   it('returns the terminal state once status reaches a terminal value', async () => {
     const responses = [
-      ok({ id: 1, state: 'queued' }),
-      ok({ id: 1, state: 'running' }),
-      ok({ id: 1, state: 'done', result: 'yay' }),
+      { id: 1, state: 'queued' },
+      { id: 1, state: 'running' },
+      { id: 1, state: 'done', result: 'yay' },
     ];
     const invoke = vi.fn().mockImplementation(async () => responses.shift()!);
 
@@ -632,7 +651,6 @@ describe('cli/wait', () => {
       definition,
       { id: 1 },
       invoke,
-      { client: {} as never },
       { timeoutMs: 600_000, pollMs: 10 },
     );
     await vi.advanceTimersByTimeAsync(60);
@@ -642,12 +660,11 @@ describe('cli/wait', () => {
   });
 
   it('throws WaitTimeout if it never reaches a terminal state', async () => {
-    const invoke = vi.fn().mockResolvedValue(ok({ id: 1, state: 'running' }));
+    const invoke = vi.fn().mockResolvedValue({ id: 1, state: 'running' });
     const promise = waitForTerminal(
       definition,
       { id: 1 },
       invoke,
-      { client: {} as never },
       { timeoutMs: 50, pollMs: 10 },
     );
     promise.catch(() => {/* swallow */});
@@ -661,14 +678,13 @@ describe('cli/wait', () => {
       _meta: { wait: { pollTool: 'list_things', idField: 'guid', statusField: 'aasm_state', terminal: ['ready'] } },
     };
     const invoke = vi.fn()
-      .mockResolvedValueOnce(ok([{ guid: 'abc', aasm_state: 'pending' }, { guid: 'xyz', aasm_state: 'ready' }]))
-      .mockResolvedValueOnce(ok([{ guid: 'abc', aasm_state: 'ready' }]));
+      .mockResolvedValueOnce([{ guid: 'abc', aasm_state: 'pending' }, { guid: 'xyz', aasm_state: 'ready' }])
+      .mockResolvedValueOnce([{ guid: 'abc', aasm_state: 'ready' }]);
 
     const promise = waitForTerminal(
       meta,
       { guid: 'abc' },
       invoke,
-      { client: {} as never },
       { timeoutMs: 600_000, pollMs: 10 },
     );
     await vi.advanceTimersByTimeAsync(60);

@@ -7,11 +7,11 @@
  *
  * The poll cadence backs off gently — 2s, 4s, 6s, 10s, 15s, capped at 15s —
  * which is plenty for jobs that take seconds to minutes. Caller can tune
- * with --poll-seconds.
+ * with --wait-poll.
  */
 
 import { CliError } from './errors.js';
-import type { ToolContext, ToolDefinition, ToolResult } from '../tools/shared.js';
+import type { ToolDefinition } from '../tools/shared.js';
 
 export interface WaitOptions {
   timeoutMs: number;
@@ -36,8 +36,7 @@ const BACKOFF = [2000, 4000, 6000, 10000, 15000];
 export async function waitForTerminal(
   definition: ToolDefinition,
   createResult: unknown,
-  invokeTool: (name: string, args: Record<string, unknown>) => Promise<ToolResult>,
-  context: ToolContext,
+  invokeTool: (name: string, args: Record<string, unknown>) => Promise<unknown>,
   options: WaitOptions,
 ): Promise<unknown> {
   const meta = definition._meta?.wait;
@@ -58,19 +57,20 @@ export async function waitForTerminal(
     if (elapsed >= options.timeoutMs) throw new WaitTimeout(elapsed, last);
 
     const delay = options.pollMs ?? BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
-    await sleep(delay);
+    await sleep(Math.min(delay, options.timeoutMs - elapsed));
+    if (Date.now() - start >= options.timeoutMs) throw new WaitTimeout(Date.now() - start, last);
     attempt += 1;
 
-    const pollResult = await invokeTool(meta.pollTool, { [meta.pollIdParam ?? idField]: id });
-    if (pollResult.isError) {
-      // Transient errors — keep polling until timeout. Surface the last error
-      // body via WaitTimeout if we never escape.
-      last = pollResult.content[0]?.text;
+    let body: unknown;
+    try {
+      body = await invokeTool(meta.pollTool, { [meta.pollIdParam ?? idField]: id });
+    } catch (error) {
+      // Only transient read failures are safe to retry. Report denials and
+      // throttling right away with the original job receipt in the CLI.
+      if (!(error instanceof CliError) || error.code !== 'NETWORK') throw error;
+      last = error.message;
       continue;
     }
-    const text = pollResult.content[0]?.text ?? '';
-    let body: unknown = text;
-    try { body = JSON.parse(text); } catch { /* plain text */ }
     last = body;
 
     const state = readState(body, meta.statusField, idField, id);
@@ -78,8 +78,6 @@ export async function waitForTerminal(
       return body;
     }
   }
-
-  void context;
 }
 
 function extractId(result: unknown, idField: string): string | number | undefined {

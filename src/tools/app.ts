@@ -58,7 +58,6 @@ Use this when the user wants to visually browse or explore assets.`,
       const params: SearchParams = {
         ...(args as SearchParams),
         include_renditions: false, // Don't include all renditions to reduce size
-        include_totals: true,
         per_page: (args as SearchParams).per_page || 24, // Reasonable default
       };
       const response = await client.searchAssets(params);

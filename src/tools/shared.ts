@@ -24,12 +24,15 @@ export interface ToolResultContent {
 export interface ToolResult {
   content: ToolResultContent[];
   isError?: boolean;
+  /** Internal hint for the CLI when text itself happens to be valid JSON. */
+  plainText?: boolean;
 }
 
 export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: {
+    additionalProperties?: unknown;
     type: string;
     properties: Record<string, unknown>;
     required: string[];
@@ -64,6 +67,7 @@ export interface ToolDefinition {
 
 export function successResult(data: unknown): ToolResult {
   return {
+    ...(typeof data === 'string' && { plainText: true }),
     content: [
       {
         type: 'text' as const,

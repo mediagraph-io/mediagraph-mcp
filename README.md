@@ -1,39 +1,52 @@
 # Mediagraph CLI
 
-A single binary that exposes the entire [Mediagraph](https://www.mediagraph.io) API to AI agents and shells. Ships as both a CLI (`mediagraph <tool>`) and an MCP server (`mediagraph serve`) — same code path, same auth, same output shape.
+Connect a compatible AI app directly to `https://mediagraph.io/mcp` using
+OAuth. For shell scripts, local files or a stdio-only client, this package
+connects to the same hosted service. The command names, flags and permissions
+come from the connected organization's tool catalog.
 
-> **About Mediagraph:** a digital asset management (DAM) platform for organizing, sharing, and AI-tagging media at scale. Learn more at [www.mediagraph.io](https://www.mediagraph.io).
+## Start with hosted MCP
 
-Built for agent workflows: every tool call returns JSON on stdout, errors on stderr with stable codes, and global flags handle the boring stuff (auth, pagination, retries, dry-runs, polling).
-
-## Install
-
-```bash
-npm install -g @mediagraph/cli     # ships the `mediagraph` command
-```
-
-## Authentication
-
-### Interactive (developer machines)
+Use a build of `@mediagraph/cli` that supports hosted MCP and a deployment
+with the connector enabled for your organization. See [Development](#development)
+for running from this checkout before publication.
 
 ```bash
-mediagraph auth login        # opens a browser, completes OAuth, persists tokens
-mediagraph auth status       # {authenticated, organization, user, token}
+npm install -g @mediagraph/cli
+mediagraph auth login
+mediagraph auth status
+mediagraph whoami
+mediagraph list-tools --brief
+mediagraph search_assets --q "campaign brief" --per_page 5
 ```
 
-Tokens are stored encrypted at `~/.mediagraph/tokens.enc` and refreshed automatically.
+Login opens the Mediagraph organization and permission picker. Choose one
+organization and review the permissions. It starts with asset read access.
+Use `auth login --read-only` to exclude write choices or
+`auth login --scope asset:read,tag:write` to narrow the choices. Login again
+to change the connection. Use a different `MEDIAGRAPH_CONFIG_DIR` per
+profile to keep several logins to the same endpoint.
 
-### Headless (CI, sandboxes, agents)
+`auth status` reports the local login. Use `whoami` when available to confirm
+the remote organization. Each invocation reads all pages of `tools/list`.
+Tool help, search, and previews require a valid connection. A newly deployed
+organization tool appears on the next command when the grant permits it.
+Hosted errors never trigger a second attempt with REST credentials.
 
-Use a Personal Access Token. Set both env vars:
+## Existing installations and automation
 
-```bash
-export MEDIAGRAPH_PAT="<token>"
-export MEDIAGRAPH_ORGANIZATION_ID="<numeric org id>"
-mediagraph auth status       # → {authenticated: true, mode: "pat", ...}
-```
+| Situation | How to connect |
+| --- | --- |
+| Hosted automation | Supply a hosted MCP bearer in `MEDIAGRAPH_MCP_ACCESS_TOKEN` through your secret manager. The caller manages its lifetime. |
+| Existing REST OAuth login | Select `MEDIAGRAPH_BACKEND=legacy`. Use `MEDIAGRAPH_BACKEND=legacy mediagraph auth login` for a new REST login. |
+| Existing PAT scripts | Set `MEDIAGRAPH_PAT` and a numeric `MEDIAGRAPH_ORGANIZATION_ID` together. This selects REST. |
+| Local `sync` and `watch` | Use separate REST credentials for the intended organization. Existing scheduled runs need a saved REST login or a PAT. |
+| Existing desktop stdio configuration | With no backend settings, bare `mediagraph` and `mediagraph serve` still launch the standalone server. |
 
-Generate a PAT in Mediagraph → Profile → Personal Access Tokens, or via `mediagraph create_personal_access_token --name "ci"`.
+A REST endpoint, client or redirect-port override selects the legacy client.
+If both hosted and REST settings are present, explicitly set
+`MEDIAGRAPH_BACKEND=hosted` or `MEDIAGRAPH_BACKEND=legacy`. Check the
+organization before running writes. A hosted login never replaces a REST login.
 
 ## CLI usage
 
@@ -45,7 +58,7 @@ mediagraph search-tools "<query>"      # ranked keyword search over the registry
 mediagraph skills [name|list|all]      # focused Markdown recipes for agents
 mediagraph skill                       # full bundled agent onboarding guide
 mediagraph sync ...                    # continuous folder sync (see below)
-mediagraph serve                       # start the MCP server on stdio
+mediagraph serve --hosted              # bridge a stdio client to hosted MCP
 mediagraph auth login | logout | status
 ```
 
@@ -66,14 +79,14 @@ Type coercion: numbers, booleans (`--flag` / `--no-flag`), arrays (comma-separat
 
 ### Global flags
 
-These work with any tool:
+Availability depends on the current tool and grant.
 
 | Flag | Purpose |
 | --- | --- |
-| `--all` | Auto-paginate `list_*` tools until exhausted |
+| `--all` | Collect pages from a paginated read tool, up to 10,000 rows |
 | `--limit N` | Cap total rows when paginating (default 10000) |
-| `--dry-run` | Print the HTTP call instead of executing — safe preview for mutations |
-| `--wait` | After a `create_*`, poll the sibling status tool until terminal |
+| `--dry-run` | Discover tools and preview the proposed call locally without invoking it |
+| `--wait` | Poll a job when `list-tools` reports `wait: true` |
 | `--wait-timeout SEC` | Cap `--wait` duration (default 600) |
 | `--envelope` | Wrap stdout in `{ok, tool, data, meta:{duration_ms, ...}}` |
 | `--brief` | Trim `list-tools` descriptions to one line |
@@ -99,7 +112,9 @@ mediagraph create_bulk_job --asset_ids 1,2,3 --tag_names sunset --tag_mode add -
 
 Stable error codes: `AUTH_REQUIRED`, `BAD_ARGS`, `UNKNOWN_COMMAND`, `UNKNOWN_TOOL`, `NOT_FOUND`, `RUN_LOCKED`, `NETWORK`, `RATE_LIMITED`, `TOOL_ERROR`, `CONFIG_ERROR`, `INTERNAL`.
 
-The client honors `Retry-After` on 429/503 (delta-seconds and HTTP-date forms), caps backoff at 60s, and surfaces `X-PAT-Disabled` as a structured auth error.
+Hosted HTTP 429 errors include the server's `Retry-After` when present. If a
+status check fails after submission, use `context.submitted` to find the job.
+Check its state before retrying. A timeout does not cancel a job.
 
 ## Search syntax
 
@@ -141,7 +156,7 @@ Harness options (the `run` command is the same in all cases):
 
 ## Discovering tools
 
-The CLI ships ~157 tools. Don't load them all — search:
+Search the catalog for this connection, or open a bundled recipe offline.
 
 ```bash
 mediagraph skills                      # focused guide index
@@ -151,38 +166,86 @@ mediagraph search-tools "watermark"
 mediagraph create_bulk_job --help     # one tool, full schema
 ```
 
-Tool groups: assets, search & filters, collections / lightboxes / storage folders, tags & taxonomies, tag imports, rights & sharing, custom meta fields, bulk jobs & uploads, rename presets, meta downloads (background CSV export), workflows, comments, notifications, webhooks, admin (user groups, invites, PATs, organization budget).
+## Connect a stdio client
 
-## Use as an MCP server
-
-For Claude Desktop and other MCP clients:
+For clients that only launch a local command, run `mediagraph auth login`
+first. Configure the client to launch the following bridge with access to
+the same configuration directory.
 
 ```json
 {
   "mcpServers": {
     "mediagraph": {
-      "command": "npx",
-      "args": ["@mediagraph/cli", "serve"]
+      "command": "mediagraph",
+      "args": ["serve", "--hosted"]
     }
   }
 }
 ```
 
-Or one-click: download the latest [`mediagraph-mcp.mcpb`](https://github.com/mediagraph-io/mediagraph-mcp/releases/latest/download/mediagraph-mcp.mcpb) bundle from [Releases](https://github.com/mediagraph-io/mediagraph-mcp/releases).
+The bridge relays the hosted catalog, calls and available gallery resources.
+It provides no local filesystem tools. Restart the bridge after changing
+logins. The standalone desktop server remains available for existing clients
+and its local resources while we verify compatibility with individual hosts.
 
-The MCP server exposes the same tools and a few resources:
-- `mediagraph://asset/{id}` — asset details
-- `mediagraph://collection/{id}` — collection with assets
-- `mediagraph://lightbox/{id}` — lightbox with assets
-- `mediagraph://search?q={query}` — search results
+### Upload large files through hosted MCP
 
-It also includes an interactive visual gallery (`search_assets_visual`) for thumbnail browsing, inline editing, ratings, tagging, and bulk downloads inside Claude Desktop.
+Grant `asset:write` and `upload:write`. Revisions also need
+`asset_data_version:write`. The CLI streams local files to signed storage
+URLs. The machine running the command must be able to read the file and
+reach storage.
+
+```bash
+mediagraph upload_file --file_path ./video.mp4 --checkpoint ./video.transfer.json
+# Only after interruption, with the same file, client and login
+mediagraph upload_file --file_path ./video.mp4 --resume ./video.transfer.json
+# Repeat the flag for multiple paths. Commas are part of the filename.
+mediagraph upload_files --file_paths ./a.jpg --file_paths ./b.mov
+mediagraph add_asset_version --id 123 --file_path ./revision.mov
+```
+
+Choose a new checkpoint filename. A batch with `--upload_guid` leaves the
+caller's session open. On a partial failure, inspect `context.results` and
+`context.failed_file` before resuming. Save `context.checkpoint` as private JSON
+when present and use `upload_file --file_path … --resume …` for that file.
+Finalize the session once all files are present.
+
+### Use the Node.js upload helper
+
+In a Node.js agent, install `@mediagraph/cli` locally and pass a connected, authorized MCP SDK `Client` for the full hosted server. The agent needs read access to the file and outbound HTTPS access to S3. Only metadata goes through MCP. The helper streams file ranges directly to signed S3 URLs.
+
+```js
+import { readFile, writeFile } from 'node:fs/promises';
+import { uploadHostedFile } from '@mediagraph/cli/dist/api/hosted-upload.js';
+
+const path = './video.mp4';
+const checkpoint = './video.upload.json';
+const { asset } = await uploadHostedFile(client, path, {
+  contentType: 'video/mp4',
+  onTransfer: data => writeFile(checkpoint, JSON.stringify(data), { mode: 0o600 }),
+});
+```
+
+For an existing upload, contribution, or new asset version, pass one of `uploadGuid`, `contributionId`, or `assetId` when starting. The result includes version details and, for new assets, a `submission` status. Check for open uploads or pending requirements before assuming submission.
+
+After interruption, resume with the same unchanged file. Name, size, and modification time checks cannot prove byte identity.
+
+```js
+const resume = JSON.parse(await readFile(checkpoint, 'utf8'));
+await uploadHostedFile(client, path, { resume });
+```
+
+Resume skips stored parts and returns the existing asset if completion already succeeded. To abandon an open transfer, call `await client.callTool({ name: 'abort_multipart_upload', arguments: { transfer_id: resume.transferId } })` instead. Check the result before discarding the checkpoint. Keep signed URLs out of logs and prompts.
 
 ## Environment
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `MEDIAGRAPH_PAT` | — | Personal Access Token (headless auth) |
+| `MEDIAGRAPH_MCP_URL` | `https://mediagraph.io/mcp` | Hosted endpoint. HTTP is allowed only on loopback. |
+| `MEDIAGRAPH_MCP_ACCESS_TOKEN` | — | Hosted bearer supplied by the caller |
+| `MEDIAGRAPH_CONFIG_DIR` | `~/.mediagraph` | Hosted login files and update cache |
+| `MEDIAGRAPH_BACKEND` | Automatic | Explicitly select `hosted` or `legacy` |
+| `MEDIAGRAPH_PAT` | — | REST Personal Access Token |
 | `MEDIAGRAPH_ORGANIZATION_ID` | — | Organization id (required with PAT) |
 | `MEDIAGRAPH_API_URL` | `https://api.mediagraph.io` | API host |
 | `MEDIAGRAPH_OAUTH_URL` | `https://mediagraph.io` | OAuth host |
@@ -197,26 +260,33 @@ It also includes an interactive visual gallery (`search_assets_visual`) for thum
 
 ## Security
 
-- Tokens encrypted at `~/.mediagraph/tokens.enc`
-- OAuth uses PKCE for public clients
-- PAT auth uses HTTP Basic + `OrganizationId` header (matches Mediagraph server-side path)
-- Access tokens auto-refreshed before expiration
-- No secrets logged or exposed in errors
+Hosted login uses OAuth with PKCE and a temporary loopback callback.
+An encrypted token file and a separate owner-only key file live together
+in the configuration directory, scoped to the endpoint. Protect that
+directory and its backups. Interactive grants refresh automatically when
+possible. `mediagraph auth logout` clears local credentials. Disconnect
+the app in Mediagraph to revoke remote access.
 
 ## Development
+
+Mediagraph Rails owns the hosted catalog in `config/mcp/tools.yml`, with
+permission checks and handlers in `app/services/mcp`. For new organization
+tools, change the server and its tests. Keep `src/tools` for compatibility.
+Use the CLI for local file access, discovery, argument parsing and output.
 
 ```bash
 git clone https://github.com/mediagraph-io/mediagraph-mcp.git
 cd mediagraph-mcp
 npm install
 npm run build       # tsup bundle to dist/
-npm test            # vitest, ~110 tests
+npm test            # vitest
 npm run typecheck
 ```
 
 Run the local build:
 
 ```bash
+node dist/index.js auth login
 node dist/index.js auth status
 node dist/index.js search_assets --q "test" --per_page 5
 ```
@@ -239,10 +309,9 @@ MIT — see [LICENSE](LICENSE).
 
 ### History provenance
 
-The MCP server automatically sends `X-Mediagraph-Source: mcp`; CLI commands,
-including sync/watch, send `X-Mediagraph-Source: cli` on authenticated Mediagraph
-API requests. The header is not sent to S3 or file-download hosts. Both sources
-appear as Agent in Mediagraph History, while remaining separately filterable.
+Hosted commands and the stdio bridge run as `mcp` in Mediagraph History.
+Standalone MCP also uses `mcp`. Legacy HTTP CLI requests, including sync and
+watch, use `cli`. Both labels appear as Agent.
 
 Use `get_asset_event_log` with `request_source` set to `mcp`, `cli`, `web`,
 `api`, `system`, `agent` (MCP and CLI), or `unknown` (historical or unattributed records).
@@ -250,6 +319,7 @@ Source labels describe provenance, not authorization or human approval.
 
 ### Dedicated super-admin folder duplication
 
+This staff command requires `MEDIAGRAPH_BACKEND=legacy` and separate REST authorization.
 Preview is the default. An active issuing membership, current super-admin role,
 and explicit `bulk_job:write` or `bulk_jobs:write` token scope are required.
 

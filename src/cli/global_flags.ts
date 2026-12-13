@@ -25,7 +25,7 @@ export interface StripResult {
 const KNOWN_NUMERIC = new Set(['limit', 'wait-timeout', 'wait-poll']);
 const KNOWN_BOOL = new Set(['all', 'dry-run', 'wait', 'envelope', 'brief']);
 
-export function stripGlobalFlags(argv: string[]): StripResult {
+export function stripGlobalFlags(argv: string[], properties: Record<string, unknown> = {}): StripResult {
   const rest: string[] = [];
   const flags: GlobalFlags = { all: false, dryRun: false, wait: false, envelope: false, brief: false };
 
@@ -44,6 +44,12 @@ export function stripGlobalFlags(argv: string[]): StripResult {
       key = key.slice(0, eq);
     }
 
+    // Tool arguments such as read_asset_text --limit belong to the server.
+    if (Object.hasOwn(properties, key)) {
+      rest.push(t);
+      if (inline === undefined && i + 1 < argv.length && !argv[i + 1].startsWith('--')) rest.push(argv[++i]);
+      continue;
+    }
     if (KNOWN_BOOL.has(key)) {
       assignBool(flags, key, inline ?? true);
       continue;

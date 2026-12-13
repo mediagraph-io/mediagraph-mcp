@@ -23,12 +23,13 @@ const SALT_LENGTH = 16;
 const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 
-export class TokenStore {
+export class TokenStore<T extends StoredTokens = StoredTokens> {
   private filePath: string;
   private encryptionKey: Buffer | null = null;
 
-  constructor(filePath?: string) {
+  constructor(filePath?: string, key?: Buffer) {
     this.filePath = filePath || join(homedir(), '.mediagraph', 'tokens.enc');
+    this.encryptionKey = key ?? null;
   }
 
   /**
@@ -82,7 +83,7 @@ export class TokenStore {
   /**
    * Save tokens to encrypted file
    */
-  save(data: StoredTokens): void {
+  save(data: T): void {
     const dir = dirname(this.filePath);
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -95,12 +96,12 @@ export class TokenStore {
    * Load tokens from encrypted file. Returns null on a missing or unreadable
    * file so callers can decide whether to re-auth.
    */
-  load(): StoredTokens | null {
+  load(): T | null {
     if (!existsSync(this.filePath)) return null;
     try {
       const encrypted = readFileSync(this.filePath);
       const decrypted = this.decrypt(encrypted);
-      return JSON.parse(decrypted) as StoredTokens;
+      return JSON.parse(decrypted) as T;
     } catch {
       return null;
     }

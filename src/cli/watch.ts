@@ -274,7 +274,7 @@ async function runViaCable(
   flags: WatchFlags,
 ): Promise<void> {
   const { token } = await runtime.client.refreshJwt();
-  const orgId = runtime.tokenStore.load()?.organizationId ?? runtime.config.patOrganizationId;
+  const orgId = runtime.isPatMode() ? runtime.config.patOrganizationId : runtime.tokenStore.load()?.organizationId;
   if (!orgId) throw new Error('No organization id available for ActionCable connection.');
 
   const cableUrl = buildCableUrl(runtime.config.apiUrl, token, orgId);
