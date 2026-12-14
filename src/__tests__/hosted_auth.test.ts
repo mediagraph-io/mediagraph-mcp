@@ -7,11 +7,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { HostedAuth } from '../auth/hosted.js';
+import { HostedStore } from '../auth/hosted-store.js';
+import { runHostedAuth } from '../cli/hosted.js';
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }));
 
 const origin = 'https://oauth.example.test';
 const resource = origin + '/mcp';
+const credentials = { client_id: 'configured-id', client_secret: 'synthetic-secret' };
 const localFetch = globalThis.fetch;
 const grant = {
   access_token: 'temporary-access', refresh_token: 'temporary-refresh',
@@ -21,7 +24,7 @@ const grant = {
 describe('hosted OAuth', () => {
   let directory: string;
   let opened: URL[];
-  let registrations: Record<string, unknown>[];
+  let port: string;
   let exchanges: URLSearchParams[];
   let requests: { url: string; init: RequestInit }[];
   let metadata: Record<string, unknown>;
@@ -30,10 +33,19 @@ describe('hosted OAuth', () => {
   let browser: ChildProcess;
   let denyToken: boolean;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // Each test supplies a specific loopback port, avoiding a developer's login listener.
+    const listener = createServer().listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+    port = String((listener.address() as { port: number }).port);
+    listener.close();
+    await once(listener, 'close');
     directory = mkdtempSync(join(tmpdir(), 'mg-hosted-auth-'));
     vi.stubEnv('MEDIAGRAPH_CONFIG_DIR', directory);
     vi.stubEnv('MEDIAGRAPH_MCP_URL', resource);
+    vi.stubEnv('MEDIAGRAPH_MCP_CLIENT_ID', credentials.client_id);
+    vi.stubEnv('MEDIAGRAPH_MCP_CLIENT_SECRET', credentials.client_secret);
+    vi.stubEnv('MEDIAGRAPH_MCP_REDIRECT_PORT', port);
     vi.stubEnv('MEDIAGRAPH_MCP_ACCESS_TOKEN', '');
     delete process.env.MEDIAGRAPH_MCP_ACCESS_TOKEN;
     vi.stubEnv('MEDIAGRAPH_PAT', 'unrelated-api-token');
@@ -42,12 +54,11 @@ describe('hosted OAuth', () => {
     protectedResource = { resource, authorization_servers: [origin] };
     metadata = {
       issuer: origin, authorization_endpoint: origin + '/oauth/authorize',
-      registration_endpoint: origin + '/oauth/register', token_endpoint: origin + '/oauth/token',
-      code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'],
+      token_endpoint: origin + '/oauth/token', grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post'],
       response_types_supported: ['code'], scopes_supported: ['asset:read', 'asset:write', 'tag:read', 'mcp:read', 'mcp:full'],
     };
     opened = [];
-    registrations = [];
     exchanges = [];
     requests = [];
     tokens = { ...grant };
@@ -57,11 +68,6 @@ describe('hosted OAuth', () => {
       switch (url) {
         case origin + '/.well-known/oauth-protected-resource/mcp': return Response.json(protectedResource);
         case origin + '/.well-known/oauth-authorization-server': return Response.json(metadata);
-        case origin + '/oauth/register': {
-          const fields = JSON.parse(String(init.body));
-          registrations.push(fields);
-          return Response.json({ ...fields, client_id: 'public-' + registrations.length }, { status: 201 });
-        }
         case origin + '/oauth/token':
           exchanges.push(new URLSearchParams(String(init.body)));
           if (denyToken) return new Response('sensitive-provider-error ' + grant.refresh_token, { status: 400 });
@@ -88,7 +94,7 @@ describe('hosted OAuth', () => {
 
   function callback(url: URL): URL {
     const target = new URL(url.searchParams.get('redirect_uri')!);
-    expect(target.href).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+    expect(target.href).toBe('http://127.0.0.1:' + port + '/callback');
     target.searchParams.set('state', url.searchParams.get('state')!);
     target.searchParams.set('code', 'synthetic-code');
     return target;
@@ -104,32 +110,36 @@ describe('hosted OAuth', () => {
     return url;
   }
 
-  it('uses public registration, fresh S256 proof, exact resource and authenticated loopback callbacks', async () => {
+  it('uses a registered picker client, S256 proof, exact resource and authenticated loopback callbacks', async () => {
     const auth = new HostedAuth();
     expect(auth.isConfigured()).toBe(false);
     await expect(auth.accessToken()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
     const url = await login(auth);
-    expect(spawn).toHaveBeenCalledWith(expect.any(String), expect.arrayContaining([url.href]),
-      { shell: false, stdio: 'ignore' });
+    const browserOptions = vi.mocked(spawn).mock.calls[0][2];
+    expect(browserOptions?.shell).toBe(false);
+    expect(browserOptions?.stdio).toBe('ignore');
+    expect(browserOptions?.env?.MEDIAGRAPH_MCP_CLIENT_SECRET).toBeUndefined();
     expect(url.origin + url.pathname).toBe(origin + '/oauth/authorize');
+    expect(url.href).not.toContain(credentials.client_secret);
     const request = Object.fromEntries(url.searchParams);
     expect(request).toMatchObject({
-      client_id: 'public-1', code_challenge_method: 'S256', response_type: 'code', resource,
+      client_id: credentials.client_id, code_challenge_method: 'S256', response_type: 'code', resource,
       state: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
     });
     expect(request.scope).toBeUndefined();
-    expect(registrations).toEqual([{
-      client_name: 'Mediagraph CLI', redirect_uris: [request.redirect_uri], response_types: ['code'],
-      grant_types: ['authorization_code', 'refresh_token'], token_endpoint_auth_method: 'none',
-    }]);
+    expect(requests.map(({ url }) => url)).toEqual([
+      origin + '/.well-known/oauth-protected-resource/mcp', origin + '/.well-known/oauth-authorization-server', origin + '/oauth/token',
+    ]);
     const exchange = Object.fromEntries(exchanges[0]);
     expect(exchange).toEqual({
-      client_id: 'public-1', grant_type: 'authorization_code', code: 'synthetic-code', resource,
+      ...credentials, grant_type: 'authorization_code', code: 'synthetic-code', resource,
       redirect_uri: request.redirect_uri, code_verifier: expect.stringMatching(/^[A-Za-z0-9._~-]{43,128}$/),
     });
     expect(createHash('sha256').update(exchange.code_verifier).digest('base64url')).toBe(request.code_challenge);
     expect(requests.every(({ init }) => init.redirect === 'error' && init.credentials === 'omit')).toBe(true);
     expect(JSON.stringify(requests)).not.toContain('unrelated-api');
+    expect(JSON.stringify(new HostedStore(resource).load())).not.toContain(credentials.client_secret);
+    expect(JSON.stringify(auth.status())).not.toContain(credentials.client_secret);
     await expect(localFetch(callback(url))).rejects.toThrow();
     expect(new HostedAuth().status()).toMatchObject({
       endpoint: resource, authenticated: true, mode: 'oauth', scopes: { list: ['asset:read'] },
@@ -172,20 +182,97 @@ describe('hosted OAuth', () => {
     expect(next.searchParams.get('state')).not.toBe(first.searchParams.get('state'));
     expect(next.searchParams.get('code_challenge')).not.toBe(first.searchParams.get('code_challenge'));
     expect(next.searchParams.get('redirect_uri')).toBe(first.searchParams.get('redirect_uri'));
-    expect(registrations).toHaveLength(1);
+    expect(next.searchParams.get('client_id')).toBe(credentials.client_id);
     await expect(running.accessToken()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
     expect(new HostedAuth().status().scopes?.list).toEqual(['asset:read']);
   });
 
-  it('registers a new exact callback instead of sharing a busy loopback port', async () => {
+  it.each(['mcp:read', 'mcp:full'])('logs in and rotates the exact %s permission without a picker', async scope => {
+    metadata.scopes_supported = ['mcp:read', 'mcp:full'];
+    tokens = { ...grant, scope, expires_in: 1 };
+    const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const pending = runHostedAuth('auth', ['login', '--scope', scope]);
+    await Promise.race([pending, vi.waitFor(() => expect(opened).toHaveLength(1))]);
+    expect(opened[0].searchParams.get('scope')).toBe(scope);
+    const [response] = await Promise.all([localFetch(callback(opened[0])), pending]);
+    expect(response.status).toBe(200);
+    expect(output).toHaveBeenCalledOnce();
+    expect(JSON.parse(String(output.mock.calls[0][0]))).toMatchObject({ scopes: { list: [scope] } });
+    expect(exchanges[0].get('client_secret')).toBe(credentials.client_secret);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    tokens = { ...tokens, access_token: 'access2', refresh_token: 'refresh2' };
+    await expect(new HostedAuth().accessToken()).resolves.toBe('access2');
+    expect(Object.fromEntries(exchanges[1])).toEqual({
+      grant_type: 'refresh_token', refresh_token: grant.refresh_token, resource, ...credentials,
+    });
+    now.mockReturnValue(Date.now() + 2000);
+    tokens = { ...tokens, scope: scope === 'mcp:read' ? 'mcp:full' : 'mcp:read', refresh_token: 'refresh3' };
+    await expect(new HostedAuth().accessToken()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    expect(exchanges[2].get('refresh_token')).toBe('refresh2');
+    expect(new HostedAuth().status().scopes?.list).toEqual([scope]);
+  });
+
+  it('rejects a token for a different connector permission before saving it', async () => {
+    const auth = new HostedAuth();
+    tokens.scope = 'mcp:full';
+    await expect(login(auth)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    await expect(login(auth, { scopes: ['mcp:read'] })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    tokens.scope = 'asset:read';
+    await expect(login(auth, { scopes: ['mcp:full'] })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    expect(auth.isConfigured()).toBe(false);
+  });
+
+  it('accepts only the read permission when a fixed connector defaults the scope', async () => {
+    metadata.scopes_supported = ['mcp:read', 'mcp:full'];
+    tokens.scope = 'mcp:read';
+    const auth = new HostedAuth();
+    const url = await login(auth);
+    expect(url.searchParams.has('scope')).toBe(false);
+    expect(auth.status().scopes?.list).toEqual(['mcp:read']);
+    tokens.scope = 'mcp:full';
+    await expect(login(auth)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    expect(auth.status().scopes?.list).toEqual(['mcp:read']);
+  });
+
+  it.each(['MEDIAGRAPH_MCP_CLIENT_ID', 'MEDIAGRAPH_MCP_CLIENT_SECRET'])('requires %s before login', async key => {
+    delete process.env[key];
+    await expect(new HostedAuth().login()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    expect(opened).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
+  it('never reuses a saved login for a different client, even before expiry', async () => {
+    await login(new HostedAuth());
+    for (const other of ['other-id', '']) {
+      vi.stubEnv('MEDIAGRAPH_MCP_CLIENT_ID', other);
+      const auth = new HostedAuth();
+      expect(auth.isConfigured()).toBe(false);
+      await expect(auth.accessToken()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+    }
+    vi.stubEnv('MEDIAGRAPH_MCP_CLIENT_ID', credentials.client_id);
+    delete process.env.MEDIAGRAPH_MCP_CLIENT_SECRET;
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600_000);
+    await expect(new HostedAuth().accessToken()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    expect(exchanges).toHaveLength(1);
+  });
+
+  it('rejects invalid callback ports before opening a browser', async () => {
+    for (const value of ['0', '80', '5050/callback', '65536', '']) {
+      vi.stubEnv('MEDIAGRAPH_MCP_REDIRECT_PORT', value);
+      await expect(new HostedAuth().login()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+    }
+    expect(opened).toHaveLength(0);
+  });
+
+  it('fails before opening the browser when the exact registered callback is busy', async () => {
     const first = await login(new HostedAuth());
     const occupied = createServer();
     occupied.listen(Number(callback(first).port), '127.0.0.1');
     await once(occupied, 'listening');
     try {
-      const second = await login(new HostedAuth());
-      expect(callback(second).port).not.toBe(callback(first).port);
-      expect(second.searchParams.get('client_id')).toBe('public-2');
+      await expect(new HostedAuth().login()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
+      expect(opened).toHaveLength(1);
+      expect(exchanges).toHaveLength(1);
     } finally {
       occupied.close();
     }
@@ -204,7 +291,7 @@ describe('hosted OAuth', () => {
     expect(await Promise.all([auth.accessToken(), other.accessToken()])).toEqual(['access2', 'access2']);
     expect(exchanges).toHaveLength(2);
     expect(Object.fromEntries(exchanges[1])).toEqual({
-      grant_type: 'refresh_token', refresh_token: grant.refresh_token, resource, client_id: 'public-1',
+      grant_type: 'refresh_token', refresh_token: grant.refresh_token, resource, ...credentials,
     });
     expect(await new HostedAuth().accessToken()).toBe('access2');
     now.mockReturnValue(start + 4000);
@@ -276,14 +363,14 @@ describe('hosted OAuth', () => {
     await expect(localFetch(callback(opened[0]))).rejects.toThrow();
   });
 
-  it('rejects private, unsupported and empty scope requests before registration', async () => {
+  it('rejects mixed, unsupported and empty scope requests before consent', async () => {
     const auth = new HostedAuth();
-    for (const scopes of [['mcp:read'], ['mcp:full'], ['asset'], ['tag:write'], []]) {
+    for (const scopes of [['mcp:read', 'asset:read'], ['mcp:full', 'mcp:read'], ['asset'], ['tag:write'], []]) {
       await expect(auth.login({ scopes })).rejects.toMatchObject({ code: 'BAD_ARGS' });
     }
     metadata.scopes_supported = ['mcp:read', 'asset:write'];
     await expect(auth.login({ readOnly: true })).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
-    expect(registrations).toHaveLength(0);
+    expect(opened).toHaveLength(0);
   });
 
   it('pins discovery and all OAuth endpoints to the exact configured resource and issuer', async () => {
@@ -293,13 +380,14 @@ describe('hosted OAuth', () => {
     protectedResource = { resource, authorization_servers: ['https://other.test'] };
     await expect(auth.login()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
     protectedResource.authorization_servers = [origin];
-    for (const field of ['issuer', 'registration_endpoint', 'token_endpoint', 'authorization_endpoint']) {
+    for (const field of ['issuer', 'token_endpoint', 'authorization_endpoint']) {
       const previous = metadata[field];
       metadata[field] = 'https://other.test/oauth';
       await expect(auth.login()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
       metadata[field] = previous;
     }
-    delete metadata.registration_endpoint;
+    metadata.registration_endpoint = origin + '/oauth/register';
+    metadata.token_endpoint_auth_methods_supported = ['none'];
     await expect(auth.login()).rejects.toMatchObject({ code: 'CONFIG_ERROR' });
     expect(requests.every(({ url }) => url.startsWith(origin + '/.well-known/'))).toBe(true);
     expect(opened).toHaveLength(0);
@@ -307,6 +395,8 @@ describe('hosted OAuth', () => {
 
   it('uses only a dedicated hosted bearer in unattended mode and keeps it out of status and files', async () => {
     delete process.env.MEDIAGRAPH_MCP_URL;
+    delete process.env.MEDIAGRAPH_MCP_CLIENT_ID;
+    delete process.env.MEDIAGRAPH_MCP_CLIENT_SECRET;
     vi.stubEnv('MEDIAGRAPH_MCP_ACCESS_TOKEN', 'hosted-bearer');
     const auth = new HostedAuth();
     expect(auth.status()).toEqual({ endpoint: 'https://mediagraph.io/mcp', authenticated: true, mode: 'env' });

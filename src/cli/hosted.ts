@@ -16,10 +16,10 @@ export async function runHostedAuth(command: string, rest: string[]): Promise<vo
       else if (options.length === 1 && options[0] === '--read-only') await auth.login({ readOnly: true });
       else if (options.length === 2 && ['--scope', '--scopes'].includes(options[0])) {
         const scopes = options[1].split(',').map(scope => scope.trim());
-        if (scopes.some(s => !s || s.startsWith('-'))) throw new CliError('BAD_ARGS', 'Provide a CSV of entity permissions.');
+        if (scopes.some(s => !s || s.startsWith('-'))) throw new CliError('BAD_ARGS', 'Provide entity permissions or one fixed MCP permission.');
         await auth.login({ scopes });
       } else {
-        throw new CliError('BAD_ARGS', 'Use mediagraph auth login [--read-only | --scope asset:read,tag:write].');
+        throw new CliError('BAD_ARGS', 'Use mediagraph auth login [--read-only | --scope asset:read,tag:write | --scope mcp:read | --scope mcp:full].');
       }
       emit(auth.status());
       return;

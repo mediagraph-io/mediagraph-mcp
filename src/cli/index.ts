@@ -12,6 +12,7 @@ Commands come from your hosted MCP connection and its approved permissions.
   mediagraph auth login                    Choose an organization and permissions
   mediagraph auth login --read-only        Limit the picker to read permissions
   mediagraph auth login --scope <CSV>      Limit choices, e.g. asset:read,tag:write
+  mediagraph auth login --scope mcp:read   Fixed read connector (mcp:full for full access)
   mediagraph auth status | logout          Inspect or clear your local login
   mediagraph list-tools [--brief]          List available commands
   mediagraph search-tools <query>          Find tools by keyword [--limit N]
@@ -30,6 +31,9 @@ Commands come from your hosted MCP connection and its approved permissions.
 
 Hosted settings:
   MEDIAGRAPH_MCP_URL                       Defaults to https://mediagraph.io/mcp
+  MEDIAGRAPH_MCP_CLIENT_ID                 Registered connector ID for hosted login
+  MEDIAGRAPH_MCP_CLIENT_SECRET             Secret for login and refresh in trusted environments
+  MEDIAGRAPH_MCP_REDIRECT_PORT             Defaults to http://127.0.0.1:52585/callback
   MEDIAGRAPH_MCP_ACCESS_TOKEN              Optional hosted bearer for automation
   MEDIAGRAPH_CONFIG_DIR                    Hosted token and update cache directory
   MEDIAGRAPH_NO_UPDATE_CHECK               Set to 1 to disable the update check
@@ -75,7 +79,9 @@ function backend([command, flag]: string[]): Backend {
   const patConfigured = pat !== undefined || org !== undefined;
   const legacy = patConfigured || env.MEDIAGRAPH_API_URL || env.MEDIAGRAPH_OAUTH_URL ||
     env.MEDIAGRAPH_CLIENT_ID || env.MEDIAGRAPH_CLIENT_SECRET || env.MEDIAGRAPH_REDIRECT_PORT;
-  const hosted = env.MEDIAGRAPH_MCP_URL !== undefined || env.MEDIAGRAPH_MCP_ACCESS_TOKEN !== undefined;
+  const hosted = env.MEDIAGRAPH_MCP_URL !== undefined || env.MEDIAGRAPH_MCP_ACCESS_TOKEN !== undefined ||
+    env.MEDIAGRAPH_MCP_CLIENT_ID !== undefined || env.MEDIAGRAPH_MCP_CLIENT_SECRET !== undefined ||
+    env.MEDIAGRAPH_MCP_REDIRECT_PORT !== undefined;
   if (!mode && legacy && hosted) {
     throw new CliError('CONFIG_ERROR', 'Both REST and MCP settings found. Set MEDIAGRAPH_BACKEND explicitly.');
   }

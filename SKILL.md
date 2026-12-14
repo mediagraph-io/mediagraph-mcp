@@ -12,27 +12,40 @@ description: |
 # Mediagraph CLI
 
 When the AI host supports remote MCP, connect to `https://mediagraph.io/mcp`
-using OAuth. Discover the current tools with `tools/list` and follow every
-`nextCursor`. Use the CLI for shell scripts, local files or a stdio bridge.
+using a registered OAuth connector. Discover the current tools with
+`tools/list` and follow every `nextCursor`. Use the CLI for shell scripts,
+local files or a stdio bridge.
 
 ## Install and connect
 
 Use a hosted-capable release with a Mediagraph deployment that has MCP enabled.
+Sign in with a confirmed account and an active membership. Anonymous accounts
+cannot connect. The deployment operator registers a picker connector, or an
+organization admin registers a fixed connector. The CLI's exact callback is
+`http://127.0.0.1:52585/callback`. A custom `MEDIAGRAPH_MCP_REDIRECT_PORT`
+must match the registered URL.
+
+In a trusted environment, inject `MEDIAGRAPH_MCP_CLIENT_ID` and
+`MEDIAGRAPH_MCP_CLIENT_SECRET` from a secret manager for login and refresh.
+Keep the same ID set when using saved credentials. Never ask the user to paste
+a connector secret into a prompt. For a picker connector, run the following
+commands and approve one eligible organization in the browser.
 
 ```bash
 npm install -g @mediagraph/cli
 mediagraph auth login
 mediagraph auth status
-mediagraph whoami
 mediagraph list-tools --brief
 mediagraph search-tools "source text"
 ```
 
-Choose one organization and review its granular permissions. The default
-picker starts with `asset:read`. Use `auth login --read-only` to exclude
-write permissions or `auth login --scope asset:read,tag:write` to narrow the
-choices. Reconnect to change the grant. Check the organization with `whoami`
-when available. A grant controls discovery and the server checks each call.
+Use `auth login --read-only` to request all advertised reads.
+For a restricted picker, use an explicit subset of its registered permissions
+such as `auth login --scope asset:read`.
+For a fixed connector, use `auth login --scope mcp:read` or
+`auth login --scope mcp:full` to match the registered permission. Verify
+the organization with `whoami` when available. The fixed read connector
+provides asset search, details, source text and relationships only.
 
 Scope the login to a deployment with `MEDIAGRAPH_MCP_URL` and keep separate
 profiles with `MEDIAGRAPH_CONFIG_DIR`. Protect this directory. It holds both
@@ -104,7 +117,7 @@ Top-level commands:
 | `skills [name/list/all]` | Print focused agent recipe guides for search, organize, metadata, ingest, bulk jobs/imports, sharing, workflows, and admin |
 | `skill [name]` | Print this full agent guide, or one focused guide when a name is provided |
 | `serve --hosted` | Bridge stdio to hosted MCP. Bare `serve` retains the desktop server by default. |
-| `auth login [--read-only \| --scope <CSV>]` / `auth logout` / `auth status` | Hosted OAuth and local login management |
+| `auth login [--read-only \| --scope <CSV>]` / `auth logout` / `auth status` | Hosted OAuth. Use entity permissions for the picker or one fixed scope, `mcp:read` or `mcp:full`. |
 | `update` | Force a fresh npm-registry check; emits `{current, latest, updateAvailable, installCommand}` JSON |
 | `list-tools` | Print every tool name, description, required + optional flags |
 | `search-tools <query>` | Ranked keyword search over the tool registry |
@@ -233,16 +246,18 @@ guid=$(mediagraph create_bulk_job --asset_ids 12,34,56 --tag_names sunset,beach 
 mediagraph watch bulk_job "$guid"      # streams progress=0/20/40/.../100, exits at done
 ```
 
-**Upload an image and watch it process:**
+**Upload an image and check processing through the same connector**
 ```bash
-id=$(mediagraph upload_file --file_path /path/to/photo.jpg | jq -r .asset.id)
-mediagraph watch asset "$id"           # exits when aasm_state=processed (or processing_error)
+transfer_id=$(mediagraph upload_file --file_path /path/to/photo.jpg | jq -er .transfer_id)
+mediagraph get_multipart_upload --transfer_id "$transfer_id" | jq .processing_state
 ```
 
-**Watch a video transcode + face-index complete:**
+Check for `processed`, `processing_error` or `uploading_error`. If processing is still in progress, check again after a delay.
+
+**Watch video processing events with separate REST credentials**
 ```bash
 id=$(mediagraph upload_file --file_path clip.mp4 | jq -r .asset.id)
-mediagraph watch asset "$id" --timeout 600
+MEDIAGRAPH_BACKEND=legacy mediagraph watch asset "$id" --timeout 600
 # emits intermediate processingProgress events (storage move, thumb, transcode,
 # face index) and exits when attrs.final_storage=true or aasm_state=processed
 ```
@@ -282,7 +297,11 @@ mediagraph generate_url --type collection --slug doggies
 mediagraph generate_url --type tag --id 609 --name Grandparent
 ```
 
-**One-shot upload** (CLI creates + finalizes the session):
+**One-shot upload**
+
+Check `submission` on the receipt. Storage folder and quick uploads marked
+`automatic` are submitted during processing. Do not submit them again.
+Processing can continue after the file transfer finishes.
 ```bash
 mediagraph upload_file --file_path /path/to/photo.jpg
 # Hosted CLI streams local files using multipart. To enable resume, start with

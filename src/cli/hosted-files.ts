@@ -144,7 +144,9 @@ async function uploadBatch(client: HostedClient, paths: string[], options: Hoste
   if (!ownsSession) return { ...progress(), submission: 'open' };
   try {
     const { submission } = await sessionCall(client, 'set_upload_done', { id: uploadId });
-    if (submission !== 'requested' && submission !== 'requirements_pending') throw new Error('Invalid submission receipt.');
+    if (submission !== 'requested' && submission !== 'automatic' && submission !== 'requirements_pending') {
+      throw new Error('Invalid submission receipt.');
+    }
     return { ...progress(), submission };
   } catch {
     throw new CliError('TOOL_ERROR', 'Files uploaded. Submission could not be confirmed.',

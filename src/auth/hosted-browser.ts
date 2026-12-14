@@ -7,31 +7,32 @@ import { CliError } from '../cli/errors.js';
 const browserFailed = () => new CliError('CONFIG_ERROR', 'Unable to open a web browser for Mediagraph login.',
   'Run login on a computer with a browser, or use MEDIAGRAPH_MCP_ACCESS_TOKEN.');
 
-/** Bind the exact redirect before registration and release it on every exit. */
+/** Only use the exact loopback callback registered for this client. */
 export async function browserAuthorization<T extends { authorizationUrl: URL }>(
   prepare: (redirectUri: string, state: string) => Promise<T>,
-  preferredPort?: number,
 ): Promise<T & { redirectUri: string; code: string }> {
+  const port = process.env.MEDIAGRAPH_MCP_REDIRECT_PORT ?? '52585';
+  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535) {
+    throw new CliError('CONFIG_ERROR', 'MEDIAGRAPH_MCP_REDIRECT_PORT must be an integer from 1024 to 65535.');
+  }
+  const host = '127.0.0.1:' + port;
+  const redirectUri = 'http://' + host + '/callback';
   const server = createServer();
   let timeout: NodeJS.Timeout | undefined;
   try {
     try {
-      server.listen(preferredPort ?? 0, '127.0.0.1');
+      server.listen(Number(port), '127.0.0.1');
       await once(server, 'listening');
-    } catch (error) {
-      if (!preferredPort || (error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw error;
-      server.listen(0, '127.0.0.1');
-      await once(server, 'listening');
+    } catch {
+      throw new CliError('CONFIG_ERROR', 'Unable to start the Mediagraph login callback at ' + redirectUri + '.',
+        'Free the port or set MEDIAGRAPH_MCP_REDIRECT_PORT to another registered port.');
     }
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new CliError('CONFIG_ERROR', 'Unable to start the login callback.');
-    const host = '127.0.0.1:' + address.port;
-    const redirectUri = 'http://' + host + '/callback';
     const state = randomBytes(32).toString('base64url');
     const request = await prepare(redirectUri, state);
 
     const code = await new Promise<string>((resolve, reject) => {
-      timeout = setTimeout(() => reject(new CliError('AUTH_REQUIRED', 'Mediagraph login timed out.')), 300_000);
+      timeout = setTimeout(() => reject(new CliError('AUTH_REQUIRED', 'Mediagraph login timed out.',
+        'Check the registered callback ' + redirectUri + ' and the requested permissions.')), 300_000);
       server.on('request', (req, res) => {
         res.setHeader('Connection', 'close');
         res.setHeader('Cache-Control', 'no-store');
@@ -57,7 +58,9 @@ export async function browserAuthorization<T extends { authorizationUrl: URL }>(
       const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32.exe' : 'xdg-open';
       const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler'] : [];
       try {
-        const browser = spawn(command, [...args, request.authorizationUrl.href], { shell: false, stdio: 'ignore' });
+        const env = { ...process.env };
+        delete env.MEDIAGRAPH_MCP_CLIENT_SECRET;
+        const browser = spawn(command, [...args, request.authorizationUrl.href], { env, shell: false, stdio: 'ignore' });
         browser.once('error', () => reject(browserFailed()));
         browser.once('exit', status => { if (status !== 0) reject(browserFailed()); });
         browser.unref();

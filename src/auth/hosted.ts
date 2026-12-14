@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { startAuthorization } from '@modelcontextprotocol/sdk/client/auth.js';
 import {
-  OAuthClientInformationFullSchema, OAuthMetadataSchema, OAuthProtectedResourceMetadataSchema, OAuthTokensSchema,
+  OAuthMetadataSchema, OAuthProtectedResourceMetadataSchema, OAuthTokensSchema,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { CliError } from '../cli/errors.js';
 import { browserAuthorization } from './hosted-browser.js';
@@ -17,6 +17,7 @@ const loginHint = 'Run `mediagraph auth login` or set MEDIAGRAPH_MCP_ACCESS_TOKE
 const envHint = 'Unset MEDIAGRAPH_MCP_ACCESS_TOKEN to manage an interactive login.';
 const bearerPattern = /^[a-zA-Z0-9._~+\/-]+=*$/;
 const entityScope = /^(?!mcp:)[a-z][a-z0-9_]*:(read|write)$/;
+const fixedScopes = ['mcp:read', 'mcp:full'];
 
 function configuredResource(): string {
   const raw = process.env.MEDIAGRAPH_MCP_URL ?? 'https://mediagraph.io/mcp';
@@ -31,11 +32,11 @@ function configuredResource(): string {
 
 // Use only Mediagraph's known routes on the configured origin. Provider errors
 // and redirects can contain credentials, so never print responses or follow them.
-async function oauthJson(origin: string, path: string, body?: URLSearchParams | string): Promise<unknown> {
+async function oauthJson(origin: string, path: string, body?: URLSearchParams): Promise<unknown> {
   try {
     const response = await fetch(origin + path, {
       method: body ? 'POST' : 'GET',
-      headers: { Accept: 'application/json', ...(typeof body === 'string' && { 'Content-Type': 'application/json' }) },
+      headers: { Accept: 'application/json' },
       body, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) await response.body?.cancel();
@@ -65,12 +66,13 @@ async function discover(resource: URL) {
   if (!auth.success || auth.data.issuer !== origin ||
       auth.data.authorization_endpoint !== origin + '/oauth/authorize' ||
       auth.data.token_endpoint !== origin + '/oauth/token' ||
-      auth.data.registration_endpoint !== origin + '/oauth/register' ||
       !auth.data.response_types_supported.includes('code') ||
+      !auth.data.grant_types_supported?.includes('authorization_code') ||
+      !auth.data.grant_types_supported.includes('refresh_token') ||
       !auth.data.code_challenge_methods_supported?.includes('S256') ||
-      !auth.data.token_endpoint_auth_methods_supported?.includes('none')) {
-    throw new CliError('CONFIG_ERROR', 'Mediagraph OAuth discovery did not offer a compatible public connector on this origin.',
-      'Check MEDIAGRAPH_MCP_URL and whether automatic registration is enabled.');
+      !auth.data.token_endpoint_auth_methods_supported?.includes('client_secret_post')) {
+    throw new CliError('CONFIG_ERROR', 'Mediagraph OAuth discovery did not offer a compatible confidential connector on this origin.',
+      'Check MEDIAGRAPH_MCP_URL and the hosted MCP deployment.');
   }
   return auth.data;
 }
@@ -83,29 +85,37 @@ function requestedScopes(options: LoginOptions, supported: string[]): string[] |
     return reads;
   }
   if (!options.scopes) return undefined;
+  if (options.scopes.length === 1 && fixedScopes.includes(options.scopes[0]) && supported.includes(options.scopes[0])) {
+    return options.scopes;
+  }
   if (!options.scopes.length || options.scopes.some(s => !entityScope.test(s) || !supported.includes(s))) {
-    throw new CliError('BAD_ARGS', 'Use supported entity permissions with --scope, such as asset:read,tag:write.');
+    throw new CliError('BAD_ARGS', 'Use supported entity permissions or a single fixed connector scope (mcp:read or mcp:full).');
   }
   return [...new Set(options.scopes)];
 }
 
-function parseTokens(raw: unknown, allowed?: string[], previous?: TokenData): TokenData {
+function parseTokens(raw: unknown, allowed: string[], previous?: TokenData): TokenData {
   const parsed = OAuthTokensSchema.safeParse(raw);
   const invalid = new CliError('AUTH_REQUIRED', 'Mediagraph returned an invalid OAuth grant.', loginHint);
   if (!parsed.success) throw invalid;
   const { access_token, token_type, expires_in, refresh_token, scope = previous?.scope } = parsed.data;
   if (!bearerPattern.test(access_token) || token_type.toLowerCase() !== 'bearer' ||
       !expires_in || !Number.isSafeInteger(expires_in) || expires_in < 0 ||
-      !scope?.trim() || (refresh_token !== undefined && !refresh_token)) throw invalid;
+      !scope?.trim() || (refresh_token !== undefined && !refresh_token) ||
+      (previous && (!refresh_token || refresh_token === previous.refresh_token))) throw invalid;
 
-  // A write grant may be narrowed to the matching read during consent.
-  for (const s of scope.trim().split(/\s+/)) {
-    if (!entityScope.test(s) || (allowed && !allowed.includes(s) &&
-        !allowed.includes(s.replace(/:read$/, ':write')))) throw invalid;
+  // The picker can narrow an entity write to a read. Fixed connectors
+  // must return exactly the registered scope, including on refresh.
+  if (fixedScopes.includes(scope)) {
+    if (!allowed.includes(scope)) throw invalid;
+  } else {
+    for (const s of scope.trim().split(/\s+/)) {
+      if (!entityScope.test(s) || (!allowed.includes(s) && !allowed.includes(s.replace(/:read$/, ':write')))) throw invalid;
+    }
   }
   return {
     access_token, token_type, expires_in, expires_at: Date.now() + expires_in * 1000,
-    refresh_token: refresh_token ?? previous?.refresh_token, scope,
+    refresh_token, scope,
   };
 }
 
@@ -113,6 +123,7 @@ export class HostedAuth {
   private readonly resource = configuredResource();
   private readonly store = new HostedStore(this.resource);
   private readonly supplied = process.env.MEDIAGRAPH_MCP_ACCESS_TOKEN;
+  private readonly clientId = process.env.MEDIAGRAPH_MCP_CLIENT_ID;
   private loginId?: string;
 
   constructor() {
@@ -123,31 +134,39 @@ export class HostedAuth {
 
   get endpoint(): URL { return new URL(this.resource); }
 
+  private clientCredentials() {
+    const secret = process.env.MEDIAGRAPH_MCP_CLIENT_SECRET;
+    if (!this.clientId?.trim() || !secret?.trim()) {
+      throw new CliError('CONFIG_ERROR', 'Set MEDIAGRAPH_MCP_CLIENT_ID and MEDIAGRAPH_MCP_CLIENT_SECRET for a registered MCP connector.',
+        'Use a trusted environment for login and refresh, or supply MEDIAGRAPH_MCP_ACCESS_TOKEN.');
+    }
+    return { client_id: this.clientId, client_secret: secret };
+  }
+
   async login(options: LoginOptions = {}): Promise<void> {
     if (this.supplied) throw new CliError('CONFIG_ERROR', 'An environment token is active.', envHint);
+    const credentials = this.clientCredentials();
     const resource = this.endpoint;
     const metadata = await discover(resource);
-    const scopes = requestedScopes(options, metadata.scopes_supported ?? []);
-    const scope = scopes?.join(' ');
-    const previous = this.store.load();
-    const auth = await browserAuthorization(async (redirectUri, state) => {
-      // Reuse the public app when possible. Transfers belong to the app as
-      // well as the member. Each authorization still needs fresh consent.
-      const clientId = previous?.redirectUri === redirectUri ? previous.clientId :
-        await registerClient(resource.origin, redirectUri);
-      const request = await startAuthorization(resource.origin, {
-        metadata, clientInformation: { client_id: clientId }, redirectUrl: redirectUri, state, scope, resource,
-      });
-      return { ...request, clientId };
-    }, previous ? Number(new URL(previous.redirectUri).port) : undefined);
+    const supported = metadata.scopes_supported ?? [];
+    const scopes = requestedScopes(options, supported);
+    // An omitted scope opens the picker or defaults a fixed read connector
+    // to mcp:read. Only an explicit request can authorize mcp:full.
+    const allowed = scopes ?? supported.filter(s => entityScope.test(s) || s === 'mcp:read');
+    if (!allowed.length) throw new CliError('CONFIG_ERROR', 'Mediagraph did not advertise a compatible default permission.');
+    const auth = await browserAuthorization((redirectUri, state) =>
+      startAuthorization(resource.origin, {
+        metadata, clientInformation: { client_id: credentials.client_id }, redirectUrl: redirectUri,
+        state, scope: scopes?.join(' '), resource,
+      }));
 
     const raw = await oauthJson(resource.origin, '/oauth/token', new URLSearchParams({
-      grant_type: 'authorization_code', client_id: auth.clientId, resource: this.resource,
+      grant_type: 'authorization_code', ...credentials, resource: this.resource,
       redirect_uri: auth.redirectUri, code: auth.code, code_verifier: auth.codeVerifier,
     }));
     const grant = {
-      resource: this.resource, clientId: auth.clientId, redirectUri: auth.redirectUri,
-      loginId: randomUUID(), tokens: parseTokens(raw, scopes),
+      resource: this.resource, clientId: credentials.client_id, redirectUri: auth.redirectUri,
+      loginId: randomUUID(), tokens: parseTokens(raw, allowed),
     };
     await this.store.exclusive(async () => this.store.save(grant));
     this.loginId = grant.loginId;
@@ -156,6 +175,9 @@ export class HostedAuth {
   private currentGrant(): HostedGrant {
     const grant = this.store.load();
     if (!grant) throw new CliError('AUTH_REQUIRED', 'No hosted Mediagraph login is available.', loginHint);
+    if (grant.clientId !== this.clientId) {
+      throw new CliError('AUTH_REQUIRED', 'The saved login requires its original MEDIAGRAPH_MCP_CLIENT_ID.', loginHint);
+    }
     // A running upload or proxy must never switch organizations after a new login.
     if (this.loginId && grant.loginId !== this.loginId) {
       throw new CliError('AUTH_REQUIRED', 'The Mediagraph login changed. Restart this command after confirming the organization.');
@@ -174,9 +196,9 @@ export class HostedAuth {
       if (!needsRefresh(current)) return current.access_token;
       if (!current.refresh_token) throw new CliError('AUTH_REQUIRED', 'The Mediagraph login expired.', loginHint);
       const raw = await oauthJson(this.endpoint.origin, '/oauth/token', new URLSearchParams({
-        grant_type: 'refresh_token', client_id: grant.clientId, resource: this.resource, refresh_token: current.refresh_token,
+        grant_type: 'refresh_token', ...this.clientCredentials(), resource: this.resource, refresh_token: current.refresh_token,
       }));
-      const replacement = parseTokens(raw, current.scope?.split(/\s+/), current);
+      const replacement = parseTokens(raw, current.scope?.split(/\s+/) ?? [], current);
       // A suspended process can outlive the lock's stale timeout.
       this.currentGrant();
       this.store.save({ ...grant, tokens: replacement });
@@ -188,7 +210,7 @@ export class HostedAuth {
     const endpoint = this.resource;
     if (this.supplied) return { endpoint, authenticated: true, mode: 'env' };
     const grant = this.store.load();
-    if (!grant) return { endpoint, authenticated: false };
+    if (!grant || grant.clientId !== this.clientId) return { endpoint, authenticated: false };
     const { tokens } = grant;
     const remaining = tokens.expires_at - Date.now();
     return {
@@ -208,20 +230,6 @@ export class HostedAuth {
     await this.store.exclusive(async () => this.store.clear());
     this.loginId = undefined;
   }
-}
-
-async function registerClient(origin: string, redirectUri: string): Promise<string> {
-  const registration = OAuthClientInformationFullSchema.safeParse(await oauthJson(origin, '/oauth/register',
-    JSON.stringify({
-      client_name: 'Mediagraph CLI', redirect_uris: [redirectUri], token_endpoint_auth_method: 'none',
-      grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'],
-    })));
-  if (!registration.success || !registration.data.client_id || registration.data.client_secret !== undefined ||
-      registration.data.token_endpoint_auth_method !== 'none' || registration.data.redirect_uris.length !== 1 ||
-      registration.data.redirect_uris[0] !== redirectUri) {
-    throw new CliError('CONFIG_ERROR', 'Mediagraph returned an invalid public client registration.');
-  }
-  return registration.data.client_id;
 }
 
 function needsRefresh(tokens: TokenData): boolean {

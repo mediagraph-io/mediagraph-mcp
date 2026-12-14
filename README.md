@@ -1,9 +1,9 @@
 # Mediagraph CLI
 
 Connect a compatible AI app directly to `https://mediagraph.io/mcp` using
-OAuth. For shell scripts, local files or a stdio-only client, this package
-connects to the same hosted service. The command names, flags and permissions
-come from the connected organization's tool catalog.
+a registered OAuth connector. For shell scripts, local files or a stdio-only
+client, this package connects to the same hosted service. The command names,
+flags and permissions come from the connected organization's tool catalog.
 
 ## Start with hosted MCP
 
@@ -11,21 +11,47 @@ Use a build of `@mediagraph/cli` that supports hosted MCP and a deployment
 with the connector enabled for your organization. See [Development](#development)
 for running from this checkout before publication.
 
+Use a confirmed Mediagraph account with an active membership. Anonymous
+accounts and automatic client registration are unavailable. For interactive
+login, run the CLI in a trusted environment where you can protect the
+connector's credentials.
+
+1. For the organization picker, have the deployment operator register a
+   picker connector. For a fixed organization and permission, an organization
+   admin can use **Integrations → OAuth Apps → Create MCP connector**.
+2. Register the exact callback `http://127.0.0.1:52585/callback`. If you
+   choose another port, register that exact URL and set
+   `MEDIAGRAPH_MCP_REDIRECT_PORT` to the same port. A busy port stops login.
+3. Supply `MEDIAGRAPH_MCP_CLIENT_ID` and `MEDIAGRAPH_MCP_CLIENT_SECRET`
+   through your secret manager. Keep the same ID available to use the
+   saved login and the secret available for refresh. Never distribute a
+   shared secret with the CLI or put it in commands, prompts or client JSON.
+
+With a picker connector, sign in and choose one eligible organization.
+Review the proposed permissions before approving access.
+
 ```bash
 npm install -g @mediagraph/cli
 mediagraph auth login
 mediagraph auth status
-mediagraph whoami
 mediagraph list-tools --brief
 mediagraph search_assets --q "campaign brief" --per_page 5
 ```
 
-Login opens the Mediagraph organization and permission picker. Choose one
-organization and review the permissions. It starts with asset read access.
-Use `auth login --read-only` to exclude write choices or
-`auth login --scope asset:read,tag:write` to narrow the choices. Login again
-to change the connection. Use a different `MEDIAGRAPH_CONFIG_DIR` per
-profile to keep several logins to the same endpoint.
+Use `auth login --read-only` to request all advertised read permissions or
+`auth login --scope asset:read,tag:write` to narrow the choices. For a
+restricted picker, request only permissions included in its registration,
+such as `auth login --scope asset:read`. Sign in again to change the
+selected organization or permissions.
+
+For a **fixed connector**, use `mediagraph auth login --scope mcp:read` or
+`mediagraph auth login --scope mcp:full` to match its registration. Only
+a fixed read connector can omit its fixed scope. The member approves the
+specified organization and permission. A read-only
+connector provides asset search, details, source text and relationships.
+Full access includes writes allowed by the member's role. Changing the
+organization or permission requires a different registration. Use a separate
+`MEDIAGRAPH_CONFIG_DIR` per profile to keep several logins to one endpoint.
 
 `auth status` reports the local login. Use `whoami` when available to confirm
 the remote organization. Each invocation reads all pages of `tools/list`.
@@ -168,9 +194,10 @@ mediagraph create_bulk_job --help     # one tool, full schema
 
 ## Connect a stdio client
 
-For clients that only launch a local command, run `mediagraph auth login`
-first. Configure the client to launch the following bridge with access to
-the same configuration directory.
+For clients that only launch a local command, complete the appropriate login
+above first. Launch the bridge with the same endpoint, configuration directory
+and connector environment, including the secret for automatic refresh.
+Alternatively supply a short-lived hosted bearer through the environment.
 
 ```json
 {
@@ -190,10 +217,10 @@ and its local resources while we verify compatibility with individual hosts.
 
 ### Upload large files through hosted MCP
 
-Grant `asset:write` and `upload:write`. Revisions also need
-`asset_data_version:write`. The CLI streams local files to signed storage
-URLs. The machine running the command must be able to read the file and
-reach storage.
+In the picker, grant `asset:write` and `upload:write`. Revisions also need
+`asset_data_version:write`. Fixed connectors require `mcp:full`.
+The CLI streams local files to signed storage URLs. The machine running the
+command must be able to read the file and reach storage.
 
 ```bash
 mediagraph upload_file --file_path ./video.mp4 --checkpoint ./video.transfer.json
@@ -208,7 +235,14 @@ Choose a new checkpoint filename. A batch with `--upload_guid` leaves the
 caller's session open. On a partial failure, inspect `context.results` and
 `context.failed_file` before resuming. Save `context.checkpoint` as private JSON
 when present and use `upload_file --file_path … --resume …` for that file.
-Finalize the session once all files are present.
+Finalize an open session once all files are present. A submission of
+`automatic` means the storage folder or quick upload handles submission
+during processing. Do not submit again. To check processing with the same
+connection, run `mediagraph get_multipart_upload --transfer_id "$transfer_id"`
+using the receipt's `transfer_id`. A completed transfer can still be processing.
+Check `processing_state` for `processed`, `processing_error` or `uploading_error`.
+Completed receipts require permission to view the asset. If that permission
+is pending, ask a library manager to confirm processing before retrying.
 
 ### Use the Node.js upload helper
 
@@ -242,6 +276,9 @@ Resume skips stored parts and returns the existing asset if completion already s
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `MEDIAGRAPH_MCP_URL` | `https://mediagraph.io/mcp` | Hosted endpoint. HTTP is allowed only on loopback. |
+| `MEDIAGRAPH_MCP_CLIENT_ID` | — | Registered picker or fixed connector ID |
+| `MEDIAGRAPH_MCP_CLIENT_SECRET` | — | Required for hosted login and refresh |
+| `MEDIAGRAPH_MCP_REDIRECT_PORT` | `52585` | Registered callback port on `127.0.0.1` for `/callback` |
 | `MEDIAGRAPH_MCP_ACCESS_TOKEN` | — | Hosted bearer supplied by the caller |
 | `MEDIAGRAPH_CONFIG_DIR` | `~/.mediagraph` | Hosted login files and update cache |
 | `MEDIAGRAPH_BACKEND` | Automatic | Explicitly select `hosted` or `legacy` |
@@ -260,7 +297,9 @@ Resume skips stored parts and returns the existing asset if completion already s
 
 ## Security
 
-Hosted login uses OAuth with PKCE and a temporary loopback callback.
+Hosted login uses OAuth with S256 PKCE and a temporary listener at the
+registered loopback callback. The CLI sends the connector secret only to
+the configured origin's token endpoint and never saves it with the login.
 An encrypted token file and a separate owner-only key file live together
 in the configuration directory, scoped to the endpoint. Protect that
 directory and its backups. Interactive grants refresh automatically when

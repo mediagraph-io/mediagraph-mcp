@@ -29,6 +29,7 @@ describe('hosted CLI local file adapters', () => {
   let client: Pick<Client, 'callTool'>;
   let calls: Array<{ name: string; args: Fields }>;
   let failure: string | undefined;
+  let automatic: boolean;
   let uploads: number;
   const names = () => calls.map(call => call.name);
 
@@ -42,6 +43,7 @@ describe('hosted CLI local file adapters', () => {
     uploads = 0;
     calls = [];
     failure = undefined;
+    automatic = false;
     let start: Fields = {};
     let receipt: Fields = {};
     const ok = (structuredContent: Fields) => ({ content: [], structuredContent });
@@ -51,7 +53,7 @@ describe('hosted CLI local file adapters', () => {
         if (name === failure) return { isError: true, content: [{ type: 'text', text: signed }] };
         switch (name) {
           case 'create_upload_session': return ok({ id: 42, guid: 'session', aws_key: 'private' });
-          case 'set_upload_done': return ok({ submission: 'requirements_pending' });
+          case 'set_upload_done': return ok({ submission: automatic ? 'automatic' : 'requirements_pending' });
           case 'start_multipart_upload':
             uploads++;
             start = { ...args, transfer_id: transfer, part_size: 1024, part_count: 1 };
@@ -65,7 +67,7 @@ describe('hosted CLI local file adapters', () => {
               ...start, state: 'completed', asset: { id: uploads, guid: 'asset' + uploads }, version_id: 5,
               data_version_number: start.asset_id ? 2 : 1,
               ...(!start.asset_id && { upload_id: 42, upload_guid: 'session', contribution_id: 8,
-                submission: start.upload_guid ? 'open' : 'requested' }),
+                submission: start.upload_guid ? 'open' : automatic ? 'automatic' : 'requested' }),
             };
             return ok(receipt);
           default: throw new Error('Unexpected tool ' + name);
@@ -203,6 +205,17 @@ describe('hosted CLI local file adapters', () => {
       .resolves.toMatchObject({ upload_id: 42, submission: 'open' });
     expect(calls[0].args.upload_guid).toBe('session');
     expect(names()).toEqual(['start_multipart_upload', 'sign_multipart_upload_parts', 'complete_multipart_upload']);
+  });
+
+  it('accepts automatic submission for new, resumed and batched uploads without replaying files', async () => {
+    automatic = true;
+    const first = await runLocalFileCall(client, catalog, single.name, { file_path: one, checkpoint });
+    expect(first).toMatchObject({ submission: 'automatic' });
+    await expect(runLocalFileCall(client, catalog, single.name, { file_path: one, resume: checkpoint })).resolves.toEqual(first);
+    await expect(runLocalFileCall(client, catalog, batch.name, { file_paths: [one, two] }))
+      .resolves.toMatchObject({ submission: 'automatic', results: [{ asset_id: 2 }, { asset_id: 3 }] });
+    expect(names().filter(name => name === 'set_upload_done')).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it('stops a partial batch without submitting or replaying files and reports completed receipts', async () => {

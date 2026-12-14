@@ -31,7 +31,7 @@ export interface HostedUploadResult {
   uploadId?: number;
   uploadGuid?: string;
   contributionId?: number | null;
-  submission?: 'open' | 'requested' | 'requirements_pending';
+  submission?: 'open' | 'requested' | 'automatic' | 'requirements_pending';
 }
 
 const isObject = (value: unknown): value is Fields =>
@@ -60,7 +60,7 @@ function completed(data: Fields, transferId: string): HostedUploadResult {
   const { upload_id: uploadId, upload_guid: uploadGuid, contribution_id: contributionId } = data;
   if (!positiveInteger(uploadId) || typeof uploadGuid !== 'string' ||
       (contributionId != null && !positiveInteger(contributionId)) ||
-      (submission !== 'open' && submission !== 'requested' && submission !== 'requirements_pending')) {
+      (submission !== 'open' && submission !== 'requested' && submission !== 'automatic' && submission !== 'requirements_pending')) {
     throw new Error('Invalid upload submission result. Check the transfer status before retrying.');
   }
   return { ...result, uploadId, uploadGuid, contributionId, submission };

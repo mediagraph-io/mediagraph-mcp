@@ -23,6 +23,7 @@ vi.mock('../sync/config.js', () => ({ loadConfig: () => ({ frequency: 'hourly' }
 const originalExitCode = process.exitCode;
 const api = 'https://api.staging.example.test';
 const mcp = 'https://staging.example.test/mcp';
+const connectorSettings = ['MEDIAGRAPH_MCP_CLIENT_ID', 'MEDIAGRAPH_MCP_CLIENT_SECRET', 'MEDIAGRAPH_MCP_REDIRECT_PORT'];
 const overrides = {
   MEDIAGRAPH_API_URL: api,
   MEDIAGRAPH_OAUTH_URL: 'https://staging.example.test',
@@ -33,7 +34,7 @@ const overrides = {
 
 beforeEach(() => {
   for (const key of [...Object.keys(overrides), 'MEDIAGRAPH_BACKEND', 'MEDIAGRAPH_PAT', 'MEDIAGRAPH_ORGANIZATION_ID',
-    'MEDIAGRAPH_MCP_ACCESS_TOKEN', 'MEDIAGRAPH_MCP_URL']) {
+    'MEDIAGRAPH_MCP_ACCESS_TOKEN', 'MEDIAGRAPH_MCP_URL', ...connectorSettings]) {
     vi.stubEnv(key, '');
     delete process.env[key];
   }
@@ -87,6 +88,15 @@ describe('CLI backend routing', () => {
     vi.clearAllMocks();
     vi.stubEnv('MEDIAGRAPH_MCP_URL', mcp);
     await expectRejected(['list-tools']);
+  });
+
+  it.each(connectorSettings)('recognizes %s as hosted configuration before routing to REST', async key => {
+    vi.stubEnv(key, 'configured');
+    await runCli(['serve']);
+    expect(routes.bridge).toHaveBeenCalledOnce();
+    vi.clearAllMocks();
+    vi.stubEnv('MEDIAGRAPH_API_URL', api);
+    await expectRejected(['auth', 'login']);
   });
 
   it.each([['legacy'], ['hosted']])('respects an explicit %s backend across separate login settings', async mode => {
