@@ -251,6 +251,16 @@ describe('cli/skill guides', () => {
     expect(index).toContain('BulkJob');
   });
 
+  it('keeps public Quick Shares separate from private invitations and share links', () => {
+    const guide = findSkillDoc('sharing')!.markdown;
+    expect(guide).toContain('public Quick Share');
+    expect(guide).not.toMatch(/mediagraph create_share /);
+    expect(guide).toContain('mediagraph get_share_link --id');
+    expect(guide).toContain('mediagraph list_access_requests --type grant');
+    expect(findSkillDoc('organize')!.markdown).not.toContain('create_asset_group_invite');
+    expect(findSkillDoc('metadata')!.markdown).toContain('merge_tags --id 10 --target_tag_id 20');
+  });
+
   it('returns a named Markdown guide with concrete commands', () => {
     const bulk = findSkillDoc('bulk');
     expect(bulk?.markdown).toContain('# Mediagraph Skill: Bulk Jobs');
