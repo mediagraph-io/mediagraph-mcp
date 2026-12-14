@@ -1,426 +1,144 @@
-/**
- * CLI dispatcher.
- *
- * Subcommands:
- *   serve                       Start the MCP server (stdio).
- *   auth login | logout | status [--pat <token> --org <id>]
- *   skill | skills              Print agent guides and focused workflow recipes.
- *   list-tools [--brief]        Print all tool names + descriptions as JSON.
- *   search-tools <query>        Keyword search over the tool registry.
- *   sync ...                    Continuous folder sync.
- *   <tool_name> [flags]         Invoke a tool, prints JSON result.
- *
- * Global flags (consumed by the dispatcher, not the tool):
- *   --all                       Auto-paginate list tools until exhausted.
- *   --limit N                   Cap total results (with --all).
- *   --dry-run                   Print the HTTP call instead of executing.
- *   --wait [--wait-timeout N] [--wait-poll N]
- *                               After a create_*, poll until terminal state.
- *   --envelope                  Wrap output in {ok, tool, data, meta}.
- *   --brief                     Trim long fields (e.g., descriptions in list-tools).
- *
- * Output:
- *   stdout — JSON result. Bare or enveloped depending on --envelope.
- *   stderr — Structured error envelope when failing. See errors.ts.
- */
-
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
-import { DryRunIntercept, type MediagraphClient } from '../api/client.js';
-import { allEntityScopes, parseScopeArg } from '../api/scopes.js';
-import { Runtime, getAuthStatus, runLogout } from '../core/runtime.js';
-import { handleTool, toolDefinitions } from '../tools/index.js';
-import type { ToolDefinition } from '../tools/shared.js';
-import { ArgParseError, helpFor, parseToolArgs } from './args.js';
-import { CliError, classify, exitCodeFor, emitError, failNow, type ErrorCode } from './errors.js';
-import { stripGlobalFlags, type GlobalFlags } from './global_flags.js';
-import { isPaginated, paginate } from './pagination.js';
+import { CliError, classify, exitCodeFor, emitError } from './errors.js';
 import { checkForUpdates, checkForUpdatesNow, printUpdateBannerIfTTY } from './update_check.js';
-import { validateWaitArguments, waitForTerminal, WaitTimeout } from './wait.js';
 
-const HELP = `Mediagraph CLI / MCP server
+const HELP = `Mediagraph CLI
 
-Mediagraph is a digital asset management (DAM) platform. This CLI exposes
-the entire API as ~157 tools, all returning JSON on stdout. New here?
-Run \`mediagraph skills\` for focused agent recipes, or \`mediagraph skill\`
-for the full onboarding guide.
+Commands come from your hosted MCP connection and its approved permissions.
 
-Usage:
-  mediagraph --version                    Print the package version
-  mediagraph update                       Force a fresh check for newer versions on npm (JSON)
-  mediagraph skills [name|list|all]       Print focused agent recipes (start here)
-  mediagraph skill [name]                 Print the full agent guide, or one focused guide
-  mediagraph serve                        Start the MCP server (stdio)
-  mediagraph auth login                   OAuth-authorize with Mediagraph (default: full read-write)
-  mediagraph auth login --read-only       OAuth, request only :read on every entity
-  mediagraph auth login --scope <CSV>     OAuth, request only the given scopes
-                                          (e.g. "asset:read,tag:read,collections:write")
-  mediagraph auth login --pat <T> --org <ID>
-                                          Persist a PAT for headless use
-  mediagraph auth logout                  Revoke and clear stored tokens
-  mediagraph auth status                  Show current auth status + scopes (JSON)
-  mediagraph list-tools [--brief]         List all tools (JSON)
-  mediagraph search-tools <query>         Find tools by keyword
-  mediagraph sync ...                     Continuous folder sync
-  mediagraph watch <type> <id>            Stream progress for a long-running job
-                                          (ActionCable WS, polling fallback). Types:
-                                          bulk_job, upload, asset, meta_import, tag_import,
-                                          ingestion, share, bulk_upload, meta_download
-  mediagraph <tool_name> [flags]          Invoke a tool, prints JSON result
-  mediagraph <tool_name> --help           Show flags for a specific tool
+  mediagraph auth login                    Choose an organization and permissions
+  mediagraph auth login --read-only        Limit the picker to read permissions
+  mediagraph auth login --scope <CSV>      Limit choices, e.g. asset:read,tag:write
+  mediagraph auth login --scope mcp:read   Fixed read connector (mcp:full for full access)
+  mediagraph auth status | logout          Inspect or clear your local login
+  mediagraph list-tools [--brief]          List available commands
+  mediagraph search-tools <query>          Find tools by keyword [--limit N]
+  mediagraph <tool> --help                 Show the current tool's flags
+  mediagraph <tool> [flags | --json OBJ]   Invoke a tool and print JSON
+  mediagraph upload_file --file_path PATH  Stream a file [--checkpoint FILE | --resume FILE]
+  mediagraph serve --hosted                Bridge stdio to the hosted server
+  mediagraph skills [name|list|all]        Show agent recipes
+  mediagraph skill                         Show the bundled guide
+  mediagraph --version | update            Show version or check for updates
 
-Global flags (work with any tool):
-  --all                                   Auto-paginate list_* tools
-  --limit N                               Cap total results when paginating
-  --dry-run                               Show the HTTP call, don't execute
-  --wait [--wait-timeout SEC]             Poll until async job is terminal
-  --envelope                              Wrap stdout in {ok, tool, data, meta}
+  --all [--limit N]                        Collect pages of a read tool
+  --dry-run                                Preview the call after discovery
+  --wait [--wait-timeout SEC]              Wait for supported jobs
+  --envelope                               Include timing and command metadata
 
-Headless auth:
-  Set MEDIAGRAPH_PAT and MEDIAGRAPH_ORGANIZATION_ID for non-interactive use.
-  PAT auth uses HTTP Basic + the OrganizationId header.
+Hosted settings:
+  MEDIAGRAPH_MCP_URL                       Defaults to https://mediagraph.io/mcp
+  MEDIAGRAPH_MCP_CLIENT_ID                 Registered connector ID for hosted login
+  MEDIAGRAPH_MCP_CLIENT_SECRET             Secret for login and refresh in trusted environments
+  MEDIAGRAPH_MCP_REDIRECT_PORT             Defaults to http://127.0.0.1:52585/callback
+  MEDIAGRAPH_MCP_ACCESS_TOKEN              Optional hosted bearer for automation
+  MEDIAGRAPH_CONFIG_DIR                    Hosted token and update cache directory
+  MEDIAGRAPH_NO_UPDATE_CHECK               Set to 1 to disable the update check
 
-Environment:
-  MEDIAGRAPH_PAT             Personal Access Token (headless auth)
-  MEDIAGRAPH_ORGANIZATION_ID Organization id (required with PAT)
-  MEDIAGRAPH_API_URL         API URL (default: https://api.mediagraph.io)
-  MEDIAGRAPH_OAUTH_URL       OAuth URL (default: https://mediagraph.io)
-  MEDIAGRAPH_CLIENT_ID       OAuth client ID (default: bundled)
-  MEDIAGRAPH_CLIENT_SECRET   OAuth client secret (confidential clients only)
-  MEDIAGRAPH_REDIRECT_PORT   Local OAuth callback port (default: 52584)
-  MEDIAGRAPH_SYNC_ROOT       Override sync state directory
-  MEDIAGRAPH_NO_UPDATE_CHECK Set to 1 to disable the daily update check`;
-
-interface Envelope {
-  ok: boolean;
-  tool: string;
-  data: unknown;
-  meta: {
-    duration_ms: number;
-    dry_run?: boolean;
-    waited?: boolean;
-    paginated?: boolean;
-  };
-}
-
-function emit(value: unknown): void {
-  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
-}
+Compatibility:
+  mediagraph sync ... | watch <type> <id>  Local operations using separate REST credentials
+  mediagraph serve                         Keep existing desktop stdio configurations
+  MEDIAGRAPH_BACKEND=legacy                Use the existing REST client, including auth login
+  MEDIAGRAPH_PAT + MEDIAGRAPH_ORGANIZATION_ID select REST for existing scripts.
+  REST endpoint or OAuth client overrides also select REST.
+  Set MEDIAGRAPH_BACKEND to hosted or legacy when both are configured.`;
 
 export async function runCli(argv: string[]): Promise<void> {
-  // Synchronously consult the update cache + show a TTY-only banner. Triggers
-  // a background refresh when stale; never blocks the dispatcher.
-  printUpdateBannerIfTTY(checkForUpdates(readPackageVersion()));
-
   try {
-    await dispatch(argv);
+    const selected = backend(argv);
+    if (argv[0] !== 'serve') printUpdateBannerIfTTY(checkForUpdates(readPackageVersion()));
+    await dispatch(argv, selected);
   } catch (e) {
-    const cliErr = classify(e);
-    emitError(cliErr);
-    process.exit(exitCodeFor(cliErr.code));
+    const error = classify(e);
+    emitError(error);
+    process.exitCode = exitCodeFor(error.code);
   }
 }
 
-async function dispatch(argv: string[]): Promise<void> {
+// Choose the transport before doing any network I/O. Never retry a failed
+// hosted operation via the old API, even if another login exists on disk.
+type Backend = 'hosted' | 'legacy';
+
+function backend([command, flag]: string[]): Backend {
+  const env = process.env;
+  const mode = env.MEDIAGRAPH_BACKEND;
+  if (mode !== undefined && mode !== 'hosted' && mode !== 'legacy') {
+    throw new CliError('CONFIG_ERROR', 'MEDIAGRAPH_BACKEND must be hosted or legacy.');
+  }
+  if (command === 'serve' && flag === '--hosted') {
+    if (mode === 'legacy') throw new CliError('CONFIG_ERROR', 'serve --hosted conflicts with MEDIAGRAPH_BACKEND=legacy.');
+    return 'hosted';
+  }
+  if (mode === 'hosted') return mode;
+
+  const pat = env.MEDIAGRAPH_PAT;
+  const org = env.MEDIAGRAPH_ORGANIZATION_ID;
+  const patConfigured = pat !== undefined || org !== undefined;
+  const legacy = patConfigured || env.MEDIAGRAPH_API_URL || env.MEDIAGRAPH_OAUTH_URL ||
+    env.MEDIAGRAPH_CLIENT_ID || env.MEDIAGRAPH_CLIENT_SECRET || env.MEDIAGRAPH_REDIRECT_PORT;
+  const hosted = env.MEDIAGRAPH_MCP_URL !== undefined || env.MEDIAGRAPH_MCP_ACCESS_TOKEN !== undefined ||
+    env.MEDIAGRAPH_MCP_CLIENT_ID !== undefined || env.MEDIAGRAPH_MCP_CLIENT_SECRET !== undefined ||
+    env.MEDIAGRAPH_MCP_REDIRECT_PORT !== undefined;
+  if (!mode && legacy && hosted) {
+    throw new CliError('CONFIG_ERROR', 'Both REST and MCP settings found. Set MEDIAGRAPH_BACKEND explicitly.');
+  }
+  if (patConfigured && (!pat?.trim() || !org || !/^[1-9]\d*$/.test(org) || !Number.isSafeInteger(Number(org)))) {
+    throw new CliError('CONFIG_ERROR', 'Set MEDIAGRAPH_PAT and a numeric MEDIAGRAPH_ORGANIZATION_ID together.');
+  }
+  if (mode === 'legacy' || legacy) return 'legacy';
+  if (hosted) return 'hosted';
+  return ['serve', 'sync', 'watch'].includes(command) ? 'legacy' : 'hosted';
+}
+
+async function dispatch(argv: string[], selected: Backend): Promise<void> {
   const [command, ...rest] = argv;
-
-  if (!command || command === '--help' || command === '-h' || command === 'help') {
-    process.stdout.write(`${HELP}\n`);
+  if (!command || ['--help', '-h', 'help'].includes(command)) {
+    process.stdout.write(HELP + '\n');
     return;
   }
-
-  if (command === '--version' || command === '-v' || command === 'version') {
-    process.stdout.write(`${readPackageVersion()}\n`);
+  if (['--version', '-v', 'version'].includes(command)) {
+    process.stdout.write(readPackageVersion() + '\n');
     return;
   }
-
   if (command === 'update' || command === 'check-update') {
-    const result = await checkForUpdatesNow(readPackageVersion());
-    emit(result);
+    process.stdout.write(JSON.stringify(await checkForUpdatesNow(readPackageVersion()), null, 2) + '\n');
     return;
   }
-
+  if (command === 'skill' || command === 'skills') {
+    const recipes = await import('./skill.js');
+    return command === 'skill' ? recipes.runSkillCli(rest) : recipes.runSkillsCli(rest);
+  }
+  if (command === 'sync' || command === 'watch') {
+    if (selected === 'hosted') {
+      throw new CliError('CONFIG_ERROR', command + ' uses REST. Select MEDIAGRAPH_BACKEND=legacy and use a separate REST login or PAT.');
+    }
+    if (command === 'sync') return (await import('./sync.js')).runSyncCli(rest);
+    const { Runtime } = await import('../core/runtime.js');
+    const runtime = new Runtime(undefined, 'cli');
+    if (!(await runtime.getAuth())) throw new CliError('AUTH_REQUIRED', 'Use MEDIAGRAPH_BACKEND=legacy mediagraph auth login for watch.');
+    return (await import('./watch.js')).runWatchCli(rest, runtime);
+  }
   if (command === 'serve') {
-    const { runServer } = await import('../server.js');
-    await runServer();
-    return;
-  }
-
-  if (command === 'auth' || command === 'login' || command === 'logout' || command === 'status' || command === 'whoami') {
-    const runtime = new Runtime(undefined, 'cli');
-    await runAuth(runtime, command, rest);
-    return;
-  }
-
-  // Strip global flags up-front so subcommands and tool parsers don't see them.
-  const { flags, rest: toolArgs } = stripGlobalFlags(rest);
-
-  if (command === 'list-tools') {
-    emit(toolDefinitions.map(t => ({
-      name: t.name,
-      description: flags.brief ? t.description.split('\n')[0] : t.description,
-      required: t.inputSchema.required,
-      properties: Object.keys(t.inputSchema.properties ?? {}),
-      ...(t._meta?.wait ? { wait: true } : {}),
-    })));
-    return;
-  }
-
-  if (command === 'sync') {
-    const { runSyncCli } = await import('./sync.js');
-    await runSyncCli(rest);
-    return;
-  }
-
-  if (command === 'watch') {
-    const { runWatchCli } = await import('./watch.js');
-    const runtime = new Runtime(undefined, 'cli');
-    if (!(await runtime.getAuth())) {
-      throw new CliError('AUTH_REQUIRED', 'Not authenticated.',
-        'Run `mediagraph auth login` (interactive) or set MEDIAGRAPH_PAT + MEDIAGRAPH_ORGANIZATION_ID for headless auth.');
+    if (rest.length && (rest.length !== 1 || rest[0] !== '--hosted')) throw new CliError('BAD_ARGS', 'Usage: mediagraph serve [--hosted]');
+    if (selected === 'hosted') {
+      return (await import('../hosted-server.js')).runHostedServer();
     }
-    await runWatchCli(rest, runtime);
-    return;
+    return (await import('../server.js')).runServer();
   }
 
-  if (command === 'search-tools' || command === 'find-tool') {
-    const { runToolSearchCli } = await import('./search.js');
-    runToolSearchCli(toolArgs);
-    return;
+  const auth = ['auth', 'login', 'logout', 'status'].includes(command);
+  if (selected === 'legacy') {
+    const legacy = await import('./legacy.js');
+    if (auth || command === 'whoami') return legacy.runLegacyAuth(command, rest);
+    const { runCommand } = await import('./commands.js');
+    return runCommand(legacy.createLegacyBackend(), command, rest);
   }
-
-  if (command === 'skill') {
-    const { runSkillCli } = await import('./skill.js');
-    runSkillCli(rest);
-    return;
-  }
-
-  if (command === 'skills') {
-    const { runSkillsCli } = await import('./skill.js');
-    runSkillsCli(rest);
-    return;
-  }
-
-  // Tool invocation
-  const definition = toolDefinitions.find(t => t.name === command);
-  if (!definition) {
-    throw new CliError('UNKNOWN_COMMAND', `Unknown command: ${command}`,
-      'Run `mediagraph skills` for agent recipes, `mediagraph search-tools <query>` to find a tool, or `mediagraph --help`.');
-  }
-
-  let parsed;
-  try {
-    parsed = parseToolArgs(definition, toolArgs);
-  } catch (e) {
-    if (e instanceof ArgParseError) {
-      throw new CliError('BAD_ARGS', e.message,
-        `See: mediagraph ${definition.name} --help`);
-    }
-    throw e;
-  }
-
-  if (parsed.help) {
-    process.stdout.write(`${helpFor(definition)}\n`);
-    return;
-  }
-
-  await invokeTool(definition, parsed.args, flags);
-}
-
-async function invokeTool(
-  definition: ToolDefinition,
-  args: Record<string, unknown>,
-  flags: GlobalFlags,
-): Promise<void> {
-  if (flags.wait && !flags.dryRun) validateWaitArguments(definition, args);
-  const runtime = new Runtime(undefined, 'cli');
-
-  if (definition.name !== 'reauthorize' && !flags.dryRun) {
-    const auth = await runtime.getAuth();
-    if (!auth) {
-      const ok = await runtime.runAutoAuth();
-      if (!ok) throw new CliError('AUTH_REQUIRED', 'Not authenticated.',
-        'Run `mediagraph auth login` (interactive) or set MEDIAGRAPH_PAT + MEDIAGRAPH_ORGANIZATION_ID for headless auth.');
-    }
-  }
-
-  if (flags.dryRun) {
-    runtime.client.dryRun = true;
-  }
-
-  const start = performance.now();
-  const ctx = runtime.toolContext();
-
-  // --dry-run: catch the intercept thrown by client.request()
-  const runOnce = async (a: Record<string, unknown>): Promise<unknown> => {
-    const result = await handleTool(definition.name, a, ctx);
-    return parseToolResult(result, definition);
-  };
-
-  let body: unknown;
-  let paginated = false;
-
-  try {
-    if (flags.all && isPaginated(definition)) {
-      body = await paginate(args, runOnce, { limit: flags.limit });
-      paginated = true;
-    } else {
-      body = await runOnce(args);
-    }
-  } catch (e) {
-    if (e instanceof DryRunIntercept) {
-      const out = {
-        dry_run: true,
-        tool: definition.name,
-        request: e.call,
-      };
-      writeOutput(out, definition, flags, performance.now() - start, { dryRun: true });
-      return;
-    }
-    throw e;
-  }
-
-  let waited = false;
-  if (flags.wait && definition._meta?.wait && !flags.dryRun) {
-    try {
-      body = await waitForTerminal(definition, body, async (toolName, toolArgs) => {
-        return handleTool(toolName, toolArgs, ctx);
-      }, ctx, {
-        timeoutMs: flags.waitTimeoutMs ?? 600_000,
-        pollMs: flags.waitPollMs,
-      });
-      waited = true;
-    } catch (e) {
-      if (e instanceof WaitTimeout) {
-        throw new CliError('TOOL_ERROR', `--wait timed out after ${e.elapsedMs}ms`,
-          'Increase --wait-timeout, or query the poll tool manually.', { lastState: e.lastState });
-      }
-      throw e;
-    }
-  }
-
-  writeOutput(body, definition, flags, performance.now() - start, { paginated, waited });
-}
-
-function parseToolResult(result: { content: { text: string }[]; isError?: boolean }, definition: ToolDefinition): unknown {
-  const text = result.content[0]?.text ?? '';
-  let body: unknown = text;
-  try { body = JSON.parse(text); } catch { /* tool returned plain text */ }
-  if (result.isError) {
-    throw new CliError('TOOL_ERROR', typeof body === 'string' ? body : `Tool ${definition.name} returned an error`,
-      undefined, typeof body === 'object' && body ? { result: body } : undefined);
-  }
-  return body;
-}
-
-function writeOutput(
-  body: unknown,
-  definition: ToolDefinition,
-  flags: GlobalFlags,
-  durationMs: number,
-  extra: { dryRun?: boolean; waited?: boolean; paginated?: boolean } = {},
-): void {
-  if (!flags.envelope) {
-    emit(body);
-    return;
-  }
-  const env: Envelope = {
-    ok: true,
-    tool: definition.name,
-    data: body,
-    meta: {
-      duration_ms: Math.round(durationMs),
-      ...(extra.dryRun ? { dry_run: true } : {}),
-      ...(extra.waited ? { waited: true } : {}),
-      ...(extra.paginated ? { paginated: true } : {}),
-    },
-  };
-  emit(env);
-}
-
-/**
- * Resolve scope flags on `auth login`:
- *   --read-only            preset: every entity at :read
- *   --scope <CSV>          explicit list (entity or group keys; bare → :write)
- *   (no flag)              default: every entity at :write (full read-write)
- *
- * The default emits entity-level scopes rather than legacy bare `write` —
- * the server's scope check honors `read` as full-read but does not treat
- * bare `write` as full-write. Entity-level is the modern, reliable shape.
- */
-function parseLoginScopeFlags(args: string[]): string[] | undefined {
-  const readOnly = args.includes('--read-only');
-  const scopeIdx = args.findIndex(a => a === '--scope' || a === '--scopes');
-  const explicit = scopeIdx !== -1 ? args[scopeIdx + 1] : undefined;
-
-  if (readOnly && explicit !== undefined) {
-    throw new CliError('BAD_ARGS', '--read-only and --scope are mutually exclusive.',
-      'Pass one or the other.');
-  }
-  if (explicit !== undefined) {
-    if (!explicit || explicit.startsWith('-')) {
-      throw new CliError('BAD_ARGS', '--scope requires a value (CSV of scope keys).',
-        'Example: --scope "asset:read,tag:read,collections:write"');
-    }
-    try {
-      return parseScopeArg(explicit);
-    } catch (e) {
-      throw new CliError('BAD_ARGS', e instanceof Error ? e.message : String(e));
-    }
-  }
-  if (readOnly) return allEntityScopes('read');
-  return allEntityScopes('write');
-}
-
-async function runAuth(runtime: Runtime, command: string, rest: string[]): Promise<void> {
-  const sub = command === 'auth' ? rest[0] : command;
-  const subArgs = command === 'auth' ? rest.slice(1) : rest;
-
-  switch (sub) {
-    case 'login':
-    case 'authorize': {
-      const patIdx = subArgs.findIndex(a => a === '--pat');
-      const orgIdx = subArgs.findIndex(a => a === '--org' || a === '--organization-id');
-      if (patIdx !== -1) {
-        const pat = subArgs[patIdx + 1];
-        const org = orgIdx !== -1 ? Number(subArgs[orgIdx + 1]) : undefined;
-        if (!pat) throw new CliError('BAD_ARGS', '--pat requires a token value.');
-        if (!org) throw new CliError('BAD_ARGS', '--pat requires --org <organization-id>.');
-        // For env-only headless mode we don't persist; tell the user how.
-        process.stdout.write(`${JSON.stringify({
-          ok: true,
-          message: 'Set these env vars in your shell profile / CI secrets to use the PAT:',
-          env: {
-            MEDIAGRAPH_PAT: pat,
-            MEDIAGRAPH_ORGANIZATION_ID: String(org),
-          },
-        }, null, 2)}\n`);
-        return;
-      }
-      const scopes = parseLoginScopeFlags(subArgs);
-      const ok = await runtime.runAutoAuth(scopes);
-      if (!ok) throw new CliError('AUTH_REQUIRED', 'OAuth authorization failed.');
-      emit(getAuthStatus(runtime));
-      return;
-    }
-    case 'logout':
-    case 'revoke': {
-      const result = await runLogout(runtime);
-      emit({ ok: true, loggedOut: true, ...result });
-      return;
-    }
-    case 'status':
-    case 'whoami':
-    case undefined: {
-      emit(getAuthStatus(runtime));
-      return;
-    }
-    default:
-      throw new CliError('UNKNOWN_COMMAND', `Unknown auth subcommand: ${sub}`, 'Use login, logout, or status.');
-  }
+  const hosted = await import('./hosted.js');
+  if (auth) return hosted.runHostedAuth(command, rest);
+  return hosted.runHostedCommand(command, rest);
 }
 
 /**
@@ -444,7 +162,3 @@ function readPackageVersion(): string {
   }
   return 'unknown';
 }
-
-void exitCodeFor;
-void emit;
-type _ = ErrorCode | MediagraphClient;

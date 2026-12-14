@@ -1,8 +1,8 @@
 /**
- * Tool search — keyword retrieval over the static tool registry.
+ * Tool search — keyword retrieval over the active grant’s tool registry.
  *
  * Goal: an agent (or human) types `mediagraph search-tools "rename file"` and
- * gets back the few tools it cares about, without paging in 157 tool
+ * gets back the few tools it cares about, without paging in all tool
  * descriptions.
  *
  * Scoring is a simple weighted token match — no TF-IDF, no fuzzy. It works
@@ -18,7 +18,8 @@
  * caller doesn't need a follow-up `--help` for obvious choices.
  */
 
-import { toolDefinitions } from '../tools/index.js';
+import { CliError } from './errors.js';
+import type { ToolDefinition } from '../tools/shared.js';
 
 interface Hit {
   name: string;
@@ -35,7 +36,7 @@ const STOPWORDS = new Set([
   'to', 'was', 'were', 'will', 'with',
 ]);
 
-export function searchTools(query: string, limit = 10): Hit[] {
+export function searchTools(toolDefinitions: ToolDefinition[], query: string, limit = 10): Hit[] {
   const queryTokens = tokenize(query).filter(t => !STOPWORDS.has(t));
   if (!queryTokens.length) return [];
 
@@ -99,20 +100,17 @@ function makeSnippet(description: string, queryTokens: string[]): string {
   return `${prefix}${description.slice(start, end).replace(/\s+/g, ' ').trim()}${suffix}`;
 }
 
-export function runToolSearchCli(args: string[]): void {
+export function runToolSearchCli(toolDefinitions: ToolDefinition[], args: string[]): void {
   const limitFlag = args.findIndex(a => a === '--limit' || a === '-n');
   let limit = 10;
   if (limitFlag !== -1) {
-    limit = parseInt(args[limitFlag + 1] ?? '10', 10);
+    limit = Number(args[limitFlag + 1]);
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new CliError('BAD_ARGS', 'Search limit must be a positive integer.');
     args.splice(limitFlag, 2);
   }
 
   const query = args.join(' ').trim();
-  if (!query) {
-    process.stderr.write(`${JSON.stringify({ error: 'Query is required. Usage: mediagraph search-tools <query> [--limit N]' }, null, 2)}\n`);
-    process.exit(2);
-  }
-
-  const hits = searchTools(query, limit);
+  if (!query) throw new CliError('BAD_ARGS', 'Usage: mediagraph search-tools <query> [--limit N]');
+  const hits = searchTools(toolDefinitions, query, limit);
   process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
 }

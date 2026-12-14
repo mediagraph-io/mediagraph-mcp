@@ -13,13 +13,14 @@
  *     with a known list field (`assets`, `data`, `items`, `results`, etc.),
  *     we extend that field on the accumulator and update totals.
  *   - We stop when:
- *       - the latest page is shorter than per_page (no more data), or
+ *       - a hosted page omits next_page, or a legacy page is short, or
  *       - we hit `--limit`, or
  *       - we hit a hard safety cap (10000 rows by default).
  *
  * Errors propagate as-is — auto-pagination doesn't suppress them.
  */
 
+import { CliError } from './errors.js';
 import type { ToolDefinition } from '../tools/shared.js';
 
 export const PAGINATED_LIST_FIELDS = ['assets', 'data', 'items', 'results', 'records'] as const;
@@ -35,6 +36,7 @@ export function isPaginated(definition: ToolDefinition): boolean {
 export interface PaginateOptions {
   limit?: number;
   perPage?: number;
+  maxPage?: number;
 }
 
 /**
@@ -51,13 +53,15 @@ export async function paginate(
   const perPage = Math.min(options.perPage ?? DEFAULT_PER_PAGE, 100);
 
   let page = 1;
+  let fetched = 0;
   let collected = 0;
   let envelope: unknown = null;
   let listField: string | null = null;
 
-  while (collected < limit) {
+  while (collected < limit && page <= (options.maxPage ?? HARD_CAP) && fetched < HARD_CAP) {
     const pageArgs = { ...args, page, per_page: perPage };
     const body = await invoke(pageArgs);
+    fetched++;
 
     if (envelope === null) {
       // First page determines shape.
@@ -86,23 +90,37 @@ export async function paginate(
       (envelope as unknown[]).push(...slice);
       collected += slice.length;
     } else if (envelope && typeof envelope === 'object' && listField) {
-      const arr = (envelope as Record<string, unknown>)[listField] as unknown[];
+      const result = envelope as Record<string, unknown>;
+      const arr = result[listField] as unknown[];
       const room = limit - collected;
       const slice = items.slice(0, room);
       arr.push(...slice);
       collected += slice.length;
-      // Carry forward total/aggs from the latest page if present.
-      copyMetaFields(body, envelope as Record<string, unknown>);
+      copyMetaFields(body, result);
+      if ('returned_count' in result) result.returned_count = collected;
+      // Following the server cursor after a mid-page limit would skip rows.
+      if (slice.length < items.length) delete result.next_page;
     }
 
-    if (items.length < perPage) break;
     if (collected >= limit) break;
-    page += 1;
+    // Filtering by record permissions can leave a short or even empty page.
+    if (body && typeof body === 'object' && 'next_page' in body) {
+      const next = body.next_page;
+      if (next == null) break;
+      if (typeof next !== 'number' || !Number.isSafeInteger(next) || next <= page) {
+        throw new CliError('TOOL_ERROR', 'Invalid pagination from Mediagraph.');
+      }
+      page = next;
+    } else {
+      // Rails omits next_page on a final page, even if that page is full.
+      if (items.length < perPage || (body && typeof body === 'object' && 'returned_count' in body)) break;
+      page++;
+    }
   }
 
   if (envelope && typeof envelope === 'object' && !Array.isArray(envelope)) {
     (envelope as Record<string, unknown>)._paginated = true;
-    (envelope as Record<string, unknown>)._pages_fetched = page;
+    (envelope as Record<string, unknown>)._pages_fetched = fetched;
     (envelope as Record<string, unknown>)._collected = collected;
   }
 
@@ -130,10 +148,12 @@ function extractItems(body: unknown, listField: string | null): unknown[] {
 }
 
 function copyMetaFields(latest: unknown, into: Record<string, unknown>): void {
+  // Only the latest page can provide a valid continuation.
+  delete into.next_page;
   if (!latest || typeof latest !== 'object') return;
   for (const [k, v] of Object.entries(latest as Record<string, unknown>)) {
     if (k === 'page' || k === 'per_page') continue;
-    if (k === 'total' || k === 'total_pages' || k === 'aggs') {
+    if (k === 'total' || k === 'total_pages' || k === 'next_page' || k === 'aggs') {
       into[k] = v;
     }
   }

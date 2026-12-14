@@ -16,6 +16,7 @@
 import { resolve as resolvePath } from 'node:path';
 
 import { Runtime } from '../core/runtime.js';
+import { CliError } from './errors.js';
 import { deleteSync, listSyncs, loadConfig, saveConfig, type Frequency, type SyncConfig, type SyncMode } from '../sync/config.js';
 import { install, uninstall } from '../sync/installer.js';
 import { lastRunPath, syncDir } from '../sync/paths.js';
@@ -178,10 +179,9 @@ function frequencySeconds(frequency: Frequency): number {
 }
 
 async function ensureAuth(runtime: Runtime): Promise<void> {
-  const token = await runtime.getAccessToken();
-  if (!token) {
-    const ok = await runtime.runAutoAuth();
-    if (!ok) fail('Authentication failed. Run `mediagraph auth login`.');
+  if (!(await runtime.getAuth())) {
+    throw new CliError('AUTH_REQUIRED', 'Sync requires REST credentials.',
+      'Run MEDIAGRAPH_BACKEND=legacy mediagraph auth login or configure a PAT and organization.');
   }
 }
 

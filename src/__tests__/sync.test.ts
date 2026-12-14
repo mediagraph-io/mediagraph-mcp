@@ -22,6 +22,7 @@ import { runDownload } from '../sync/download.js';
 import { runUpload } from '../sync/upload.js';
 import { runTwoWay } from '../sync/two_way.js';
 import { searchTools } from '../cli/search.js';
+import { toolDefinitions } from '../tools/index.js';
 import { configPath, lockPath, statePath, syncDir } from '../sync/paths.js';
 
 let tmpHome: string;
@@ -448,27 +449,27 @@ describe('sync/two_way', () => {
 
 describe('cli/search', () => {
   it('finds a tool by exact name', () => {
-    const hits = searchTools('search_assets');
+    const hits = searchTools(toolDefinitions, 'search_assets');
     expect(hits[0].name).toBe('search_assets');
   });
 
   it('ranks token matches: name > description', () => {
-    const hits = searchTools('rename');
+    const hits = searchTools(toolDefinitions, 'rename');
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0].name).toMatch(/rename/);
   });
 
   it('returns empty for stopword-only queries', () => {
-    expect(searchTools('the and of')).toEqual([]);
+    expect(searchTools(toolDefinitions, 'the and of')).toEqual([]);
   });
 
   it('respects the limit argument', () => {
-    const hits = searchTools('asset', 3);
+    const hits = searchTools(toolDefinitions, 'asset', 3);
     expect(hits.length).toBeLessThanOrEqual(3);
   });
 
   it('matches a flag/property name (e.g., "watermark")', () => {
-    const hits = searchTools('watermark');
+    const hits = searchTools(toolDefinitions, 'watermark');
     expect(hits.length).toBeGreaterThan(0);
   });
 });

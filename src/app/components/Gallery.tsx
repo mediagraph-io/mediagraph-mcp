@@ -10,7 +10,7 @@ interface GalleryProps {
   perPage: number;
   totalPages: number;
   onSelectAsset: (asset: Asset) => void;
-  onPageChange: (page: number) => void;
+  onPageChange?: (page: number) => void;
   isLoading: boolean;
   app: App | null;
 }
@@ -79,13 +79,13 @@ export function Gallery({
 
   const handlePrevPage = useCallback(() => {
     if (page > 1) {
-      onPageChange(page - 1);
+      onPageChange?.(page - 1);
     }
   }, [page, onPageChange]);
 
   const handleNextPage = useCallback(() => {
     if (page < totalPages) {
-      onPageChange(page + 1);
+      onPageChange?.(page + 1);
     }
   }, [page, totalPages, onPageChange]);
 
@@ -268,7 +268,7 @@ export function Gallery({
       </div>
 
       {/* Pagination */}
-      {totalPages > 1 && (
+      {totalPages > 1 && onPageChange && (
         <div className="gallery-pagination">
           <button
             className="pagination-btn pagination-prev"

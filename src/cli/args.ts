@@ -8,6 +8,7 @@
  * Mapping:
  *   string/number/integer/boolean -> --flag value (boolean: --flag / --no-flag)
  *   array                         -> repeatable --flag, or --flag a,b,c, or JSON
+ *   hosted file_paths             -> one literal path per flag, or --json
  *   object                        -> --flag '<json>' (single JSON blob)
  *   union types (e.g. ['number','string']) -> string-first, coerce to number if numeric
  *
@@ -24,6 +25,7 @@ interface Property {
   type?: SchemaType;
   description?: string;
   items?: Property;
+  literalPaths?: boolean;
   enum?: unknown[];
   properties?: Record<string, Property>;
 }
@@ -38,7 +40,7 @@ export class ArgParseError extends Error {}
 export function parseToolArgs(definition: ToolDefinition, argv: string[]): ParseResult {
   const props = (definition.inputSchema.properties ?? {}) as Record<string, Property>;
   const required = definition.inputSchema.required ?? [];
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null);
   let help = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -84,7 +86,7 @@ export function parseToolArgs(definition: ToolDefinition, argv: string[]): Parse
       }
     }
 
-    const prop = props[name];
+    const prop = Object.hasOwn(props, name) ? props[name] : undefined;
     if (!prop) {
       throw new ArgParseError(`Unknown flag: --${name} (run with --help for available flags)`);
     }
@@ -131,7 +133,10 @@ function coerceValue(name: string, raw: string, prop: Property, existing: unknow
 
   if (types.includes('array')) {
     let next: unknown[];
-    if (raw.startsWith('[')) {
+    if (prop.literalPaths) {
+      // Commas and brackets can be part of a single local filename.
+      next = [raw];
+    } else if (raw.startsWith('[')) {
       try { next = JSON.parse(raw); } catch (e) {
         throw new ArgParseError(`--${name} expected JSON array: ${(e as Error).message}`);
       }

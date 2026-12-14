@@ -10,7 +10,7 @@
  * Codes are flat strings (not numeric) so additions don't shift values.
  */
 
-import { MediagraphApiError } from '../api/client.js';
+import { MediagraphApiError } from '../api/errors.js';
 import { groupForEntity, scopeTier, type ScopeLevel, type ScopeTier } from '../api/scopes.js';
 
 export type ErrorCode =

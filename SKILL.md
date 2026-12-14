@@ -11,71 +11,56 @@ description: |
 
 # Mediagraph CLI
 
-A single binary that exposes the entire [Mediagraph](https://www.mediagraph.io)
-API as both an MCP server (stdio) and a CLI. Agents should prefer the CLI
-form — it returns plain JSON on stdout that you can parse and pipe.
+When the AI host supports remote MCP, connect to `https://mediagraph.io/mcp`
+using a registered OAuth connector. Discover the current tools with
+`tools/list` and follow every `nextCursor`. Use the CLI for shell scripts,
+local files or a stdio bridge.
 
-**About Mediagraph:** a digital asset management (DAM) platform for
-organizing, sharing, and AI-tagging media at scale. Product info, pricing,
-and demos at [www.mediagraph.io](https://www.mediagraph.io); API reference
-at [docs.mediagraph.io](https://docs.mediagraph.io).
+## Install and connect
 
-## Install / setup
+Use a hosted-capable release with a Mediagraph deployment that has MCP enabled.
+Sign in with a confirmed account and an active membership. Anonymous accounts
+cannot connect. The deployment operator registers a picker connector, or an
+organization admin registers a fixed connector. The CLI's exact callback is
+`http://127.0.0.1:52585/callback`. A custom `MEDIAGRAPH_MCP_REDIRECT_PORT`
+must match the registered URL.
 
-```bash
-npm install -g @mediagraph/cli        # provides the `mediagraph` command
-mediagraph skills                      # focused recipe index for agents
-mediagraph skills bulk                 # one focused guide by use case
-mediagraph skill                       # → prints this guide; start here cold
-mediagraph auth login                  # OAuth, opens a browser, persists tokens (full read-write)
-mediagraph auth login --read-only      # OAuth with :read on every entity (safer for grants)
-mediagraph auth login --scope "asset:read,tag:write,collections:write"
-                                       # OAuth with a specific scope set
-mediagraph auth status                 # JSON: {authenticated, organization, user, token, scopes}
-```
-
-Tokens persist at `~/.mediagraph/tokens.enc`. Refresh is automatic.
-
-### Scopes
-
-Scopes are entity-level (`asset:write`, `comment:read`, `webhook:write`) with
-group-level shorthand for back-compat (`assets:write` covers every entity in
-the `assets` group). `write` implies `read` for the same key. Sibling
-entities are independent unless granted via the group form.
-
-`auth status` surfaces the current OAuth token's scopes (`scopes.list`) and
-flags legacy/empty lists as `fullAccess: true`. PAT scopes can't be
-introspected from the CLI — they're set at PAT creation. When the server
-rejects a request with `error: "insufficient_scope"`, the CLI surfaces a
-structured `INSUFFICIENT_SCOPE` error (exit 3) naming the missing scope, its
-group, and how to remediate (`scope` → regenerate; `admin_required` →
-reauthorize from an admin membership).
-
-### Headless / CI auth (Personal Access Token)
-
-For non-interactive environments, set both:
+In a trusted environment, inject `MEDIAGRAPH_MCP_CLIENT_ID` and
+`MEDIAGRAPH_MCP_CLIENT_SECRET` from a secret manager for login and refresh.
+Keep the same ID set when using saved credentials. Never ask the user to paste
+a connector secret into a prompt. For a picker connector, run the following
+commands and approve one eligible organization in the browser.
 
 ```bash
-export MEDIAGRAPH_PAT="<your personal access token>"
-export MEDIAGRAPH_ORGANIZATION_ID="<numeric org id>"
-mediagraph auth status   # → {authenticated: true, mode: "pat", organization: {id: ...}}
+npm install -g @mediagraph/cli
+mediagraph auth login
+mediagraph auth status
+mediagraph list-tools --brief
+mediagraph search-tools "source text"
 ```
 
-Generate a PAT at Mediagraph → Profile → Personal Access Tokens, or via
-`mediagraph create_personal_access_token --name "..."`.
+Use `auth login --read-only` to request all advertised reads.
+For a restricted picker, use an explicit subset of its registered permissions
+such as `auth login --scope asset:read`.
+For a fixed connector, use `auth login --scope mcp:read` or
+`auth login --scope mcp:full` to match the registered permission. Verify
+the organization with `whoami` when available. The fixed read connector
+provides asset search, details, source text and relationships only.
 
-Other env vars:
+Scope the login to a deployment with `MEDIAGRAPH_MCP_URL` and keep separate
+profiles with `MEDIAGRAPH_CONFIG_DIR`. Protect this directory. It holds both
+encrypted tokens and their local key. `auth logout` clears the local login.
+For automation, inject `MEDIAGRAPH_MCP_ACCESS_TOKEN` through a secret manager.
+Keep credentials and signed URLs out of prompts.
 
-| Var | Purpose |
-| --- | --- |
-| `MEDIAGRAPH_API_URL` | Override API host (default `https://api.mediagraph.io`) |
-| `MEDIAGRAPH_OAUTH_URL` | Override OAuth host (default `https://mediagraph.io`) |
-| `MEDIAGRAPH_CLIENT_ID` | Custom OAuth client (default: bundled public client) |
-| `MEDIAGRAPH_CLIENT_SECRET` | Confidential client secret (rare) |
-| `MEDIAGRAPH_REDIRECT_PORT` | Local OAuth callback port (default 52584) |
-| `MEDIAGRAPH_SYNC_ROOT` | Override sync state directory |
-| `MEDIAGRAPH_CONFIG_DIR` | Override config dir (default `~/.mediagraph`) — used for the update-check cache |
-| `MEDIAGRAPH_NO_UPDATE_CHECK` | `1` to disable the daily npm-registry update check + banner |
+## Compatibility
+
+`sync` and `watch` require separate REST credentials. For an existing REST
+login use `MEDIAGRAPH_BACKEND=legacy`. For PAT scripts set `MEDIAGRAPH_PAT`
+and `MEDIAGRAPH_ORGANIZATION_ID` together. A REST endpoint or OAuth client
+override selects legacy mode. Use an explicit backend if both hosted and REST
+settings are present. Never switch accounts or credentials to work around a
+denied call.
 
 ## Invocation contract
 
@@ -97,19 +82,18 @@ Stable error codes (`code` field): `AUTH_REQUIRED`, `INSUFFICIENT_SCOPE`,
 `BAD_ARGS`, `UNKNOWN_COMMAND`, `UNKNOWN_TOOL`, `NOT_FOUND`, `RUN_LOCKED`,
 `NETWORK`, `RATE_LIMITED`, `TOOL_ERROR`, `CONFIG_ERROR`, `INTERNAL`.
 
-`INSUFFICIENT_SCOPE` (exit 3) is permanent for the current token — do not
-retry. The error `context` carries `{required, entity, group, reason, tier,
-method, path}` so you can decide whether to ask the user to re-`auth login`
-with broader scopes, or to grant a specific one.
+If a command is unavailable, check `list-tools` and the grant. Stop on a
+permission denial. If polling fails, `context.submitted` identifies the job
+that already started. Check its status before considering another submission.
 
-### Global flags (work with any tool)
+### Global flags
 
 | Flag | Purpose |
 | --- | --- |
-| `--all` | Auto-paginate `list_*` tools until exhausted |
+| `--all` | Collect pages of a paginated read tool, up to 10,000 rows |
 | `--limit N` | Cap total rows when paginating (default 10000) |
-| `--dry-run` | Print the HTTP call instead of executing — safe preview for mutations |
-| `--wait` | After a `create_*`, poll the sibling `get_*` until terminal state |
+| `--dry-run` | Preview after discovery, without calling the hosted tool |
+| `--wait` | Poll jobs marked `wait: true` in `list-tools` |
 | `--wait-timeout SEC` | Cap `--wait` duration (default 600) |
 | `--envelope` | Wrap stdout in `{ok, tool, data, meta:{duration_ms, ...}}` |
 | `--brief` | Trim `list-tools` descriptions to one line |
@@ -132,8 +116,8 @@ Top-level commands:
 | --- | --- |
 | `skills [name/list/all]` | Print focused agent recipe guides for search, organize, metadata, ingest, bulk jobs/imports, sharing, workflows, and admin |
 | `skill [name]` | Print this full agent guide, or one focused guide when a name is provided |
-| `serve` | Start MCP server (stdio). Used by Claude Desktop, etc. |
-| `auth login [--read-only \| --scope <CSV>]` / `auth logout` / `auth status` | OAuth lifecycle (default = full read-write) |
+| `serve --hosted` | Bridge stdio to hosted MCP. Bare `serve` retains the desktop server by default. |
+| `auth login [--read-only \| --scope <CSV>]` / `auth logout` / `auth status` | Hosted OAuth. Use entity permissions for the picker or one fixed scope, `mcp:read` or `mcp:full`. |
 | `update` | Force a fresh npm-registry check; emits `{current, latest, updateAvailable, installCommand}` JSON |
 | `list-tools` | Print every tool name, description, required + optional flags |
 | `search-tools <query>` | Ranked keyword search over the tool registry |
@@ -163,6 +147,7 @@ Type coercion:
 - numbers/booleans/strings: as written (`--per_page 25`, `--enabled true`)
 - booleans: `--flag` ⇒ true, `--no-flag` ⇒ false, or explicit `--flag true`
 - arrays: comma-separated (`--asset_ids 1,2,3`), repeated (`--ids 1 --ids 2`), or JSON (`--ids '[1,2,3]'`)
+- Hosted `--file_paths` accepts one literal path per flag. Repeat the flag for more files.
 - objects: JSON only (`--filter '{"k":"v"}'`)
 
 If you don't know a tool's schema, run:
@@ -194,107 +179,26 @@ The `q` parameter supports advanced operators:
 Common fields: `tag_text`, `filename.keyword`, `description`, `title`, `ext`,
 `creator_text`, `copyright`, `city`, `state`, `country`.
 
-Sort: pass `order` or its alias `direction` (`asc`/`desc`). Results carry an
-implicit `id:asc` tiebreaker.
+## Discover capabilities
 
-## Capability map
+Use `mediagraph search-tools "<task>"` and `mediagraph <tool> --help` to
+see the current options. The catalog is specific to the connected organization
+and grant. Use `mediagraph skills list` for offline workflow examples.
 
-The CLI exposes ~160 tools across these groups. Use `list-tools` for the
-authoritative inventory; this map is the mental model.
-
-**Discover** — `whoami`, `get_organization`, `get_organization_branding`,
-`list_memberships`, `get_membership`, `list-tools`.
-
-**Assets** — `search_assets`, `get_asset`, `update_asset`, `delete_asset`,
-`get_asset_counts`, `get_trashed_assets`, `get_popular_assets`,
-`add_tags_to_asset`, `get_asset_auto_tags`, `get_asset_face_taggings`,
-`tag_video_face`, `detect_video_faces`, `explain_asset_search` (super-admin),
-`get_asset_versions`, `revert_asset`, `get_asset_download`,
-`delete_published_image`.
-
-**Search & filters** — `list_search_queries`, `get_search_query`,
-`create_search_query`, `update_search_query`, `delete_search_query`,
-`list_filter_groups`, `get_filter_group`, `create_filter_group`,
-`update_filter_group`, `delete_filter_group`.
-
-**Groups** (Collections / Lightboxes / Storage Folders) —
-`list_collections`, `get_collection`, `create_collection`,
-`update_collection`, `delete_collection`, `get_collections_tree`,
-`add_asset_to_collection`, `list_lightboxes`, `get_lightbox`,
-`create_lightbox`, `update_lightbox`, `delete_lightbox`,
-`get_lightboxes_tree`, `add_asset_to_lightbox`, `list_storage_folders`,
-`get_storage_folder`, `create_storage_folder`, `update_storage_folder`,
-`add_assets_to_group`.
-
-**Tags & taxonomies** — `list_tags`, `get_tag`, `create_tag`, `update_tag`,
-`delete_tag`, `merge_tags`, `check_tag_name`, `list_auto_tags`,
-`get_auto_tag`, `delete_auto_tag`, `bulk_find_auto_tags`, `get_tagging`,
-`delete_tagging`, `list_taxonomies`, `create_taxonomy`, `create_taxonomy_tag`,
-`list_creator_tags`, `create_creator_tag`.
-
-**Tag imports** (CSV/XLS) — `list_tag_imports`, `get_tag_import`,
-`create_tag_import`, `update_tag_import`, `delete_tag_import`,
-`update_tag_import_mapping`, `start_tag_import`, `get_tag_import_tags`.
-
-**Rights & sharing** — `list_rights_packages`, `create_rights_package`,
-`list_share_links`, `get_share_link`, `create_share_link`,
-`delete_share_link`, `list_access_requests`, `get_access_request`,
-`submit_access_request`, `get_share_status`, `list_shares`, `create_share`.
-
-**Custom meta fields** — `list_custom_meta_fields`, `get_custom_meta_field`,
-`create_custom_meta_field`, `update_custom_meta_field`,
-`delete_custom_meta_field`, `export_custom_meta_fields`.
-
-**Bulk jobs** — `list_bulk_jobs`, `get_bulk_job`, `create_bulk_job`,
-`cancel_bulk_job`, `get_bulk_job_queue_position`, `preview_rename_bulk_job`,
-`bulk_download_assets`, `list_meta_imports`, `get_meta_import`,
-`list_ingestions`. To stream progress in real-time use `mediagraph watch
-bulk_job <guid>` — see "Watching long-running jobs" above.
-
-**Uploads** — `upload_file` (one file: file_path or base64 file_data),
-`upload_files` (many local files), `create_upload_session` +
-`set_upload_done` (long-lived sessions for batches), `add_assets_to_upload`
-(register pre-built asset records), `can_upload` (quota check). Files
-larger than 16 MiB automatically use direct-to-S3 multipart with parallel
-parts and per-part retry; smaller files use a single signed PUT. Both
-paths stream from disk — no whole-file buffering.
-
-**Rename presets** — `list_rename_presets`, `get_rename_preset`,
-`create_rename_preset`, `update_rename_preset`, `delete_rename_preset`,
-`reorder_rename_presets`.
-
-**Meta downloads** (background CSV export) — `list_meta_downloads`,
-`get_meta_download_columns`, `create_meta_download`, `update_meta_download`.
-
-**Workflows & comments** — `list_workflows`, `approve_workflow_step`,
-`create_comment`, `delete_comment`, `update_comment`.
-
-**Notifications** — `list_notifications`, `get_notification_count`.
-
-**Webhooks** — `list_webhooks`, `get_webhook`, `create_webhook`,
-`delete_webhook`, `get_webhook_logs`.
-
-**Admin** — `list_user_groups`, `create_user_group`, `list_invites`,
-`create_invite`, `update_invite`, `resend_invite`,
-`list_personal_access_tokens`, `create_personal_access_token`,
-`delete_personal_access_token`, `disable_personal_access_token`,
-`enable_personal_access_token`, `add_organization_cai_budget`,
-`grant_organization_cai_budget`, `mark_organization_cai_invoice_paid`,
-`extend_organization_trial`.
-
-**Reauthorize** — `reauthorize` switches to a different organization
-(triggers a fresh OAuth flow).
-
-**URLs** — `generate_url` builds deep-link URLs for any entity (asset,
-collection, lightbox, storage_folder, tag, creator_tag, share_link, or
-explore root). Honors the org's custom domain (e.g. `dam.mer.fm`) when
-set, falls back to `https://mediagraph.io/{slug}/...`. Pass whichever
-identifier you have (guid for assets; slug for collections/folders;
-composite slug or id+name for lightboxes; id for tags). The tool will
-autofetch the entity if needed to derive a missing identifier; pass
-`--autofetch false` to skip and just build from what you provided.
+- For an answer with sources, search for candidate assets, inspect a result by
+  GUID, and use `read_asset_text` to read available document, transcript or
+  OCR text. Continue with `next_offset`. Restart if `source_revision` changes.
+- Use `get_related_assets` for permitted supporting material. Cite the source
+  asset and the relevant excerpt or timecode. Report missing evidence.
+- Use `generate_url` for links when available. Check sharing and rights
+  before distributing a file or link.
+- For changes, verify the target IDs and use `--dry-run` to inspect the request.
+  The server checks actual permissions and data only on execution.
 
 ## Watching long-running jobs
+
+With hosted MCP, use `--wait` where available. The following `watch` examples
+require a separate REST login in the intended organization.
 
 For anything that runs asynchronously on the server (bulk jobs, asset
 processing, imports, share generation, …) prefer `mediagraph watch` over
@@ -342,16 +246,18 @@ guid=$(mediagraph create_bulk_job --asset_ids 12,34,56 --tag_names sunset,beach 
 mediagraph watch bulk_job "$guid"      # streams progress=0/20/40/.../100, exits at done
 ```
 
-**Upload an image and watch it process:**
+**Upload an image and check processing through the same connector**
 ```bash
-id=$(mediagraph upload_file --file_path /path/to/photo.jpg | jq -r .asset.id)
-mediagraph watch asset "$id"           # exits when aasm_state=processed (or processing_error)
+transfer_id=$(mediagraph upload_file --file_path /path/to/photo.jpg | jq -er .transfer_id)
+mediagraph get_multipart_upload --transfer_id "$transfer_id" | jq .processing_state
 ```
 
-**Watch a video transcode + face-index complete:**
+Check for `processed`, `processing_error` or `uploading_error`. If processing is still in progress, check again after a delay.
+
+**Watch video processing events with separate REST credentials**
 ```bash
 id=$(mediagraph upload_file --file_path clip.mp4 | jq -r .asset.id)
-mediagraph watch asset "$id" --timeout 600
+MEDIAGRAPH_BACKEND=legacy mediagraph watch asset "$id" --timeout 600
 # emits intermediate processingProgress events (storage move, thumb, transcode,
 # face index) and exits when attrs.final_storage=true or aasm_state=processed
 ```
@@ -391,40 +297,38 @@ mediagraph generate_url --type collection --slug doggies
 mediagraph generate_url --type tag --id 609 --name Grandparent
 ```
 
-**One-shot upload** (CLI creates + finalizes the session):
+**One-shot upload**
+
+Check `submission` on the receipt. Storage folder and quick uploads marked
+`automatic` are submitted during processing. Do not submit them again.
+Processing can continue after the file transfer finishes.
 ```bash
 mediagraph upload_file --file_path /path/to/photo.jpg
-# → asset id returned. Files >16 MiB auto-use S3 multipart.
+# Hosted CLI streams local files using multipart. To enable resume, start with
+# --checkpoint NEW_FILE and use --resume FILE with the unchanged file after interruption.
 ```
 
 **Batch upload across many calls** (agent owns the session lifecycle):
 ```bash
-session=$(mediagraph create_upload_session --name "trip 2026" | jq -r .guid)
-id=$(mediagraph create_upload_session ... | jq .id)   # or capture id from same call
-
-for f in ~/Pictures/trip-2026/*.{jpg,raw}; do
-  mediagraph upload_file --file_path "$f" --upload_guid "$session"
-done
-
-mediagraph set_upload_done --id "$id"
-# Each upload_file is independently retryable; the session persists across
-# crashes and reboots until you finalize it.
+session=$(mediagraph create_upload_session --name "trip 2026")
+guid=$(printf '%s' "$session" | jq -r .guid)
+id=$(printf '%s' "$session" | jq -r .id)
+mediagraph upload_files --upload_guid "$guid" --file_paths ./one.jpg --file_paths ./two.mov &&
+  mediagraph set_upload_done --id "$id"
 ```
 
 ## Tips for agents
 
 - For multi-step workflows, capture stdout into a variable and `jq` the IDs
   rather than re-querying.
-- Pagination defaults are conservative; pass `--per_page 100` for bulk
-  reads. Total counts live in the `total` field.
-- For unfamiliar tools, run `<tool> --help` first — it prints the schema
-  flags with descriptions; cheaper than guessing.
-- The CLI is fully non-interactive after `auth login`. If `auth status` says
-  `authenticated: false`, log in again before retrying.
-- Treat the OpenAPI spec at `doc/open_api.json` (in this repo) as the
-  authoritative source for response shapes if a tool's output is ambiguous.
+- Follow `next_page` even after an empty page. `returned_count` counts
+  visible results. Use `--all --limit N` to collect pages automatically.
+- Run `<tool> --help` for the grant's current flags and descriptions.
+- Recheck the active organization after a login change.
 
 ## Continuous folder sync
+
+Use a REST login or PAT for sync. A hosted MCP grant cannot run it.
 
 Mirror a remote storage folder to a local directory (or vice versa) and keep
 them in sync on a schedule. Resilient to crashes and reboots: every run is

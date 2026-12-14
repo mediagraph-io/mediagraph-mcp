@@ -23,5 +23,6 @@ export interface PaginatedResponse<T> {
 export interface ApiError {
   error: string;
   message?: string;
+  errors?: Record<string, string[]>;
   details?: Record<string, unknown>;
 }

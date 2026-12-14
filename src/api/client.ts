@@ -2,7 +2,11 @@
  * Mediagraph API Client - Complete API Coverage
  */
 
+import { MediagraphApiError } from './errors.js';
 import type { AdminFolderDuplicationRequest, AdminFolderDuplicationResponse } from './types/jobs.js';
+
+// Preserve existing imports without loading the REST client in hosted commands.
+export { MediagraphApiError, type InsufficientScopeBody } from './errors.js';
 
 import type {
   Asset,
@@ -74,44 +78,6 @@ export interface MediagraphClientConfig {
   getAccessToken?: () => Promise<string | null>;
   /** When true, request() throws DryRunIntercept describing the call instead of executing it. */
   dryRun?: boolean;
-}
-
-/** 403 envelope when the server's scope check rejects a request. */
-export interface InsufficientScopeBody extends ApiError {
-  error: 'insufficient_scope';
-  reason?: 'scope' | 'admin_required';
-  required?: string;
-}
-
-export class MediagraphApiError extends Error {
-  /** Retry-After value (ms) on 429/503 — callers honor this for backoff. */
-  public retryAfterMs?: number;
-  /** True when the server set X-PAT-Disabled (PAT was disabled by an admin). */
-  public patDisabled?: boolean;
-  /** Method + path of the blocked request, when known. */
-  public method?: string;
-  public path?: string;
-
-  constructor(
-    public statusCode: number,
-    public errorBody: ApiError,
-  ) {
-    super(errorBody.message || errorBody.error || 'API Error');
-    this.name = 'MediagraphApiError';
-  }
-
-  /** True when the 403 body is the structured insufficient_scope envelope. */
-  get insufficientScope(): boolean {
-    return this.statusCode === 403 && this.errorBody.error === 'insufficient_scope';
-  }
-  get requiredScope(): string | undefined {
-    return this.insufficientScope ? (this.errorBody as InsufficientScopeBody).required : undefined;
-  }
-  get scopeReason(): 'scope' | 'admin_required' | undefined {
-    if (!this.insufficientScope) return undefined;
-    const r = (this.errorBody as InsufficientScopeBody).reason;
-    return r === 'admin_required' || r === 'scope' ? r : undefined;
-  }
 }
 
 /** Maximum time we'll honor Retry-After before giving up on retries. */
@@ -191,9 +157,12 @@ export class MediagraphClient {
     options: {
       params?: Record<string, unknown>;
       body?: unknown;
+      acceptPlainText?: boolean;
+      retry?: boolean;
     } = {},
   ): Promise<T> {
     let url = `${this.apiUrl}${path}`;
+    const form = options.body instanceof FormData ? options.body : undefined;
 
     if (this.dryRun) {
       throw new DryRunIntercept({
@@ -201,7 +170,9 @@ export class MediagraphClient {
         path,
         url,
         params: options.params,
-        body: options.body,
+        body: form ? Object.fromEntries(Array.from(form, ([key, value]) => [
+          key, typeof value === 'string' ? value : { filename: value.name, content_type: value.type, size: value.size },
+        ])) : options.body,
       });
     }
 
@@ -229,13 +200,15 @@ export class MediagraphClient {
     }
 
     let lastError: Error | null = null;
+    const maxAttempts = options.retry === false ? 1 : this.maxRetries;
 
-    for (let attempt = 0; attempt < this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
+          Accept: options.acceptPlainText ? 'text/plain, application/json' : 'application/json',
         };
+        // For multipart requests fetch must generate the boundary and Content-Type together.
+        if (!form) headers['Content-Type'] = 'application/json';
         if (this.requestSource) headers['X-Mediagraph-Source'] = this.requestSource;
         if (auth.mode === 'bearer') {
           headers.Authorization = `Bearer ${auth.token}`;
@@ -250,7 +223,7 @@ export class MediagraphClient {
         };
 
         if (options.body && method !== 'GET') {
-          fetchOptions.body = JSON.stringify(options.body);
+          fetchOptions.body = form ?? JSON.stringify(options.body);
         } else if (options.params && method !== 'GET') {
           fetchOptions.body = JSON.stringify(options.params);
         }
@@ -292,7 +265,7 @@ export class MediagraphClient {
           const retryAfterMs = parseRetryAfter(response.headers.get('Retry-After'));
           const exponential = this.retryDelay * Math.pow(2, attempt);
           const delay = Math.min(retryAfterMs ?? exponential, MAX_RETRY_DELAY_MS);
-          const isFinalAttempt = attempt >= this.maxRetries - 1;
+          const isFinalAttempt = attempt >= maxAttempts - 1;
           // If the server asks us to wait longer than we're willing to, or
           // we've used all our attempts, surface a structured error so the
           // CLI can render a useful hint instead of looping.
@@ -332,7 +305,10 @@ export class MediagraphClient {
           throw new MediagraphApiError(response.status, errorBody);
         }
 
-        const contentType = response.headers.get('Content-Type');
+        const contentType = response.headers.get('Content-Type')?.toLowerCase();
+        if (options.acceptPlainText && contentType?.split(';', 1)[0].trim() === 'text/plain') {
+          return await response.text() as T;
+        }
         if (!contentType?.includes('application/json')) {
           return {} as T;
         }
@@ -353,7 +329,7 @@ export class MediagraphClient {
           throw error;
         }
 
-        if (attempt < this.maxRetries - 1) {
+        if (attempt < maxAttempts - 1) {
           await this.sleep(this.retryDelay * Math.pow(2, attempt));
           continue;
         }
@@ -488,10 +464,9 @@ export class MediagraphClient {
   // ============================================================================
 
   async searchAssets(params: SearchParams = {}): Promise<SearchResponse> {
-    const apiParams: Record<string, unknown> = {
-      page: params.page || 1,
-      per_page: params.per_page || 25,
-    };
+    const page = Math.max(1, Math.trunc(params.page || 1));
+    const perPage = Math.min(100, Math.max(1, Math.trunc(params.per_page || 25)));
+    const apiParams: Record<string, unknown> = { page, per_page: perPage };
 
     // Copy all search params
     const searchKeys: (keyof SearchParams)[] = [
@@ -504,27 +479,32 @@ export class MediagraphClient {
       'gps', 'bounds', 'captured_at', 'missing_captured_at', 'created_at',
       'updated_at', 'snapshot_timestamp', 'proximity_field', 'proximity_word_1',
       'proximity_word_2', 'proximity_max_gaps', 'user_ids', 'creator_ids',
-      'include_totals', 'as_filters', 'include_renditions', 'include_meta',
+      'as_filters', 'include_renditions', 'include_meta',
     ];
 
+    // Rails treats the query string "false" as truthy for this flag.
+    if (params.include_totals === true) apiParams.include_totals = true;
     for (const key of searchKeys) {
       if (params[key] !== undefined) {
         apiParams[key] = params[key];
       }
     }
 
-    const response = await this.request<{ assets: Asset[]; total?: number; aggs?: Record<string, unknown> }>(
-      'GET',
-      '/api/assets/search',
-      { params: apiParams },
-    );
+    const response = await this.request<{
+      assets: Asset[];
+      total_entries?: number;
+      total?: number;
+      aggs?: Record<string, unknown>;
+    }>('GET', '/api/assets/search', { params: apiParams });
 
+    const assets = response.assets ?? [];
+    const total = response.total_entries ?? response.total ?? assets.length;
     return {
-      assets: response.assets || [],
-      total: response.total || response.assets?.length || 0,
-      page: params.page || 1,
-      per_page: params.per_page || 25,
-      total_pages: Math.ceil((response.total || response.assets?.length || 0) / (params.per_page || 25)),
+      assets,
+      total,
+      page,
+      per_page: perPage,
+      total_pages: Math.ceil(total / perPage),
       aggs: response.aggs,
     };
   }
@@ -705,11 +685,11 @@ export class MediagraphClient {
   }
 
   async getAssetContent(id: number | string): Promise<unknown> {
-    return this.request('GET', `/api/assets/${id}/content`);
+    return this.request('GET', `/api/assets/${id}/content`, { acceptPlainText: true });
   }
 
   async getAssetOcrContent(id: number | string): Promise<unknown> {
-    return this.request('GET', `/api/assets/${id}/ocr_content`);
+    return this.request('GET', `/api/assets/${id}/ocr_content`, { acceptPlainText: true });
   }
 
   async updateAssetDescription(id: number | string, description: string): Promise<unknown> {
@@ -787,7 +767,21 @@ export class MediagraphClient {
   }
 
   async uploadAssetTranscript(id: number | string, transcript: string): Promise<unknown> {
-    return this.request('PUT', `/api/assets/${id}/upload_transcript`, { body: { transcript } });
+    // Rails chooses SRT conversion by filename and validates the cues on upload.
+    const vtt = /^\uFEFF?WEBVTT(?:\s|$)/.test(transcript);
+    if (!vtt && !/^[ \t]*\d+:\d{2}:\d{2}[,.]\d{3}[ \t]+-->/m.test(transcript)) {
+      throw new Error('Provide timed WebVTT or SubRip (SRT) captions.');
+    }
+    const body = new FormData();
+    body.append('transcript', new File([transcript], vtt ? 'transcript.vtt' : 'transcript.srt', {
+      type: vtt ? 'text/vtt' : 'application/x-subrip',
+    }));
+    // A successful write increments the transcript version, so never replay an ambiguous PUT.
+    const result = await this.request<{ errors?: Record<string, string[]> }>(
+      'PUT', `/api/assets/${id}/upload_transcript`, { body, retry: false },
+    );
+    if (result.errors) throw new Error(Object.values(result.errors).flat().join(' ') || 'Transcript upload failed.');
+    return result;
   }
 
   // ── Search-adjacent asset reads ─────────────────────────────────────

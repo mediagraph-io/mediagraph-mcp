@@ -50,9 +50,9 @@ describe('dedicated folder duplication', () => {
   it('polls with the GUID as id and continues through retryable errors', async () => {
     vi.useFakeTimers();
     const poll = vi.fn()
-      .mockResolvedValueOnce({content: [{type: 'text', text: JSON.stringify({guid: 'g1', aasm_state: 'errored'})}]})
-      .mockResolvedValueOnce({content: [{type: 'text', text: JSON.stringify({guid: 'g1', aasm_state: 'processed', error: 'destination changed'})}]});
-    const promise = waitForTerminal(definition, {guid: 'g1'}, poll, {} as ToolContext, {timeoutMs: 10000, pollMs: 10});
+      .mockResolvedValueOnce({guid: 'g1', aasm_state: 'errored'})
+      .mockResolvedValueOnce({guid: 'g1', aasm_state: 'processed', error: 'destination changed'});
+    const promise = waitForTerminal(definition, {guid: 'g1'}, poll, {timeoutMs: 10000, pollMs: 10});
     await vi.advanceTimersByTimeAsync(25);
     expect(await promise).toMatchObject({aasm_state: 'processed', error: 'destination changed'});
     expect(poll).toHaveBeenCalledTimes(2);

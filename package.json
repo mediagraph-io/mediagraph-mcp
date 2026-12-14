@@ -1,6 +1,6 @@
 {
   "name": "@mediagraph/cli",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "CLI and MCP server for Mediagraph - Digital Asset Management Platform",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -8,8 +8,8 @@
     "mediagraph": "./dist/index.js"
   },
   "scripts": {
-    "build": "NODE_ENV=production tsup src/index.ts --format esm --dts --clean && npm run build:app:prod",
-    "build:dev": "tsup src/index.ts --format esm --dts --clean && npm run build:app:dev",
+    "build": "NODE_ENV=production tsup src/index.ts src/api/hosted-upload.ts --format esm --dts --clean && npm run build:app:prod",
+    "build:dev": "tsup src/index.ts src/api/hosted-upload.ts --format esm --dts --clean && npm run build:app:dev",
     "build:app:prod": "NODE_ENV=production vite build --config vite.config.ts",
     "build:app:dev": "NODE_ENV=development vite build --config vite.config.ts",
     "build:app": "vite build --config vite.config.ts",

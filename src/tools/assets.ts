@@ -548,10 +548,10 @@ Pass none of value/text/*_id to clear the field. The asset is reindexed on succe
     },
     {
       name: 'upload_asset_transcript',
-      description: 'Upload a closed-caption / transcript text for a video asset (e.g. WebVTT or plain text).',
+      description: 'Upload timed WebVTT or SubRip (SRT) captions for a video asset.',
       inputSchema: {
         type: 'object',
-        properties: { id: idParam, transcript: { type: 'string' } },
+        properties: { id: idParam, transcript: { type: 'string', description: 'The full WebVTT or SRT file contents, including timestamps.' } },
         required: ['id', 'transcript'],
       },
     },

@@ -3,6 +3,7 @@ import { useApp, useHostStyleVariables } from '@modelcontextprotocol/ext-apps/re
 import type { McpUiToolResultNotification, McpUiToolInputNotification } from '@modelcontextprotocol/ext-apps';
 import { Gallery } from './components/Gallery';
 import { DetailPanel } from './components/DetailPanel';
+import { galleryPageRequest } from './gallerySearch';
 import type { Asset, SearchResponse } from './types';
 
 type ToolResult = McpUiToolResultNotification['params'];
@@ -22,6 +23,7 @@ function normalizeAssetTags(asset: Asset): Asset {
 }
 
 interface AppState {
+  searchInput?: ToolInput;
   searchResponse: SearchResponse | null;
   selectedAsset: Asset | null;
   isLoading: boolean;
@@ -121,11 +123,9 @@ export default function App() {
     }
   }, []);
 
-  // Handle streaming tool input
-  const handleToolInput = useCallback((_input: ToolInput) => {
-    // Tool input comes before result, can be used for loading states
-    // Since this UI only handles search_assets_visual, we can set loading state
-    setState(prev => ({ ...prev, isLoading: true, error: null }));
+  // The host supplies the complete search arguments before the first result.
+  const handleToolInput = useCallback((input: ToolInput) => {
+    setState(prev => ({ ...prev, searchInput: input, isLoading: true, error: null }));
   }, []);
 
   // Set up MCP App connection
@@ -251,19 +251,13 @@ export default function App() {
   // Handle pagination
   const handlePageChange = useCallback(async (page: number) => {
     if (!app || !state.searchResponse) return;
+    const request = galleryPageRequest(state.searchInput, page, state.searchResponse.per_page);
+    if (!request) return;
 
     setState(prev => ({ ...prev, isLoading: true }));
 
     try {
-      // Re-run the search with new page
-      const result = await app.callServerTool({
-        name: 'search_assets',
-        arguments: {
-          page,
-          per_page: state.searchResponse.per_page,
-          include_renditions: true,
-        },
-      });
+      const result = await app.callServerTool(request);
 
       if (result.isError) {
         setState(prev => ({ ...prev, isLoading: false }));
@@ -283,7 +277,7 @@ export default function App() {
       console.error('Failed to change page:', err);
       setState(prev => ({ ...prev, isLoading: false }));
     }
-  }, [app, state.searchResponse]);
+  }, [app, state.searchInput, state.searchResponse]);
 
   // Handle adding asset to lightbox
   const handleAddToLightbox = useCallback(async (assetId: number, lightboxId: number) => {
@@ -353,7 +347,7 @@ export default function App() {
           perPage={state.searchResponse.per_page}
           totalPages={state.searchResponse.total_pages}
           onSelectAsset={handleSelectAsset}
-          onPageChange={handlePageChange}
+          onPageChange={state.searchInput?.arguments ? handlePageChange : undefined}
           isLoading={state.isLoading}
           app={app}
         />

@@ -4,7 +4,9 @@ This file provides guidance to Claude Code when working with this repository.
 
 ## Project Overview
 
-Mediagraph MCP is a Model Context Protocol (MCP) server that provides AI assistants with access to the Mediagraph digital asset management API. It enables Claude and other MCP-compatible AI assistants to search, manage, and organize media assets.
+The Mediagraph CLI discovers organization tools from the hosted MCP service.
+It also provides a stdio bridge, local file transfers and sync utilities.
+The original standalone server and REST client remain for compatibility.
 
 **Tech Stack:**
 - TypeScript with ESM modules
@@ -43,7 +45,10 @@ npm start
 
 ```
 src/
-├── index.ts              # MCP server entry point, CLI handling
+├── index.ts              # CLI and stdio entry point
+├── core/hosted.ts        # hosted SDK transport and discovery
+├── cli/hosted.ts         # shell flags, local file adapters and hosted calls
+├── hosted-server.ts      # stdio bridge without local file tools
 ├── api/
 │   ├── client.ts         # Mediagraph API client (all HTTP methods)
 │   ├── types.ts          # Re-exports from types/
@@ -57,7 +62,7 @@ src/
 ├── auth/
 │   ├── oauth.ts          # OAuth flow with PKCE support
 │   └── token-store.ts    # Encrypted token storage
-├── tools/                # MCP tool definitions and handlers
+├── tools/                # Legacy standalone definitions and handlers
 │   ├── index.ts          # Combines all tool modules
 │   ├── shared.ts         # Common types and helpers
 │   ├── assets.ts         # Asset tools (search, get, update, etc.)
@@ -75,49 +80,18 @@ src/
 
 ## Architecture Patterns
 
-### Tool Module Pattern
+### Hosted organization tools
 
-Each tool module in `src/tools/` exports a `ToolModule` with:
-- `definitions`: Array of MCP tool definitions with JSON Schema
-- `handlers`: Object mapping tool names to async handler functions
+Mediagraph Rails owns the catalog, scopes and execution. Add organization
+operations in that checkout under `config/mcp/tools.yml` and `app/services/mcp`.
+See the Rails guide at `docs/hosted-mcp.md`. Verify allowed and denied calls
+there. Commands become available through `tools/list` without a CLI release.
 
-```typescript
-export const exampleTools: ToolModule = {
-  definitions: [
-    {
-      name: 'tool_name',
-      description: 'What this tool does',
-      inputSchema: { type: 'object', properties: {...}, required: [...] },
-    },
-  ],
-  handlers: {
-    async tool_name(args, { client }) {
-      return successResult(await client.someMethod(args));
-    },
-  },
-};
-```
-
-### API Client Pattern
-
-The `MediagraphClient` class:
-- Takes a `getAccessToken` function (not a static token) for dynamic token retrieval
-- Includes retry logic with exponential backoff
-- Handles rate limiting and token refresh
-- All methods are async and return typed responses
-
-### Result Helpers
-
-Use these in tool handlers:
-- `successResult(data)` - Wraps successful responses
-- `errorResult(message)` - Wraps error responses with `isError: true`
-
-## Adding New API Endpoints
-
-1. **Add types** in appropriate file under `src/api/types/`
-2. **Add client method** in `src/api/client.ts`
-3. **Add tool definition and handler** in appropriate `src/tools/*.ts` file
-4. **Test** - Run `npm test` and `npm run build`
+Keep schema handling generic in `src/cli`. Only add a local adapter for a
+feature that needs client-side work, such as streaming local file ranges.
+The hosted path must honor the active grant, including narrowed schemas.
+Do not fall back to REST on a hosted error. Keep legacy login, PAT and
+standalone desktop behavior isolated from the hosted login.
 
 ## Testing
 
