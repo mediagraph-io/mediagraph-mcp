@@ -5,7 +5,7 @@ import { TokenStore } from '../auth/token-store.js';
 import { runCli } from '../cli/index.js';
 import { handleTool } from '../tools/index.js';
 
-const fetchMock = vi.fn<[string, RequestInit], Promise<Response>>();
+const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>();
 const client = new MediagraphClient({ requestSource: 'mcp', getAccessToken: async () => 'test-token' });
 
 beforeEach(() => {

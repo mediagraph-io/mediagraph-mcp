@@ -95,7 +95,7 @@ describe('api/multipart', () => {
     let aborted = false;
     let completed: { uploadId: string | null; xml: string } | null = null;
 
-    const fetchImpl = vi.fn().mockImplementation(async (rawUrl: string, init: RequestInit) => {
+    const fetchImpl = vi.fn(async (rawUrl: string, init: RequestInit) => {
       const url = new URL(rawUrl);
       const partNumber = url.searchParams.get('partNumber');
       const uploadId = url.searchParams.get('uploadId');
@@ -191,7 +191,7 @@ describe('api/multipart', () => {
 
   it('aborts the multipart session if a part fails permanently', async () => {
     makeFile(6 * 1024 * 1024);
-    const fetchImpl = vi.fn().mockImplementation(async (rawUrl: string, init: RequestInit) => {
+    const fetchImpl = vi.fn(async (rawUrl: string, init: RequestInit) => {
       const url = new URL(rawUrl);
       const partNumber = url.searchParams.get('partNumber');
       const isInitiate = url.searchParams.has('uploads') && init.method === 'POST';
